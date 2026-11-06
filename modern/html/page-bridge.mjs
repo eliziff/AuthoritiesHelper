@@ -55,9 +55,7 @@ globalThis.AUTHORITIES_PDF_DECODERS = () => decoders ??= parsed.then(() => Promi
     inflate(packed).then(response => response.blob()).then((blob) => reader.readAsDataURL(new Blob([blob], { type: "application/wasm" })), reject);
   })]))).then(Object.fromEntries);
 
-const pending = new Map();
-const recognition = new Map();
-let nextId = 0, failure = null;
+let nextId = 0;
 // A desktop program runs the runtime itself, natively, and names where the page reaches it
 // (../webview/native-runtime.mjs); its page carries no runtime or engine.
 // The runtime is carried gzipped: it is inflated off the main thread, then started as its Worker.
@@ -97,8 +95,10 @@ function nativeChannel(base) {
   return channel;
 }
 
+/** A runtime Worker, with what it was asked and why it stopped: a runtime that stops ends its own work, no other's. */
 function startRuntime(name) {
-let worker;
+const pending = new Map(), recognition = new Map();
+let worker, failure = null;
 const ready = (native ? Promise.resolve(null) : runtimeCode ??= parsed.then(() => inflate(payload.runtime)).then(response => response.blob()))
   .then((code) => new Promise((resolve, reject) => {
   const workerUrl = code && URL.createObjectURL(new Blob([code], { type: "text/javascript" }));
@@ -167,7 +167,7 @@ const ready = (native ? Promise.resolve(null) : runtimeCode ??= parsed.then(() =
     pdfServiceUrl: globalThis.ALR_PDF_SERVICE_URL ? new URL(globalThis.ALR_PDF_SERVICE_URL, location.href).href : undefined });
 }));
 ready.catch(() => { /* each request reports it */ });
-return { ready, post: (message, transfer) => worker.postMessage(message, transfer) };
+return { ready, pending, post: (message, transfer) => worker.postMessage(message, transfer), get failure() { return failure; } };
 }
 let runtime;
 // The book's cover and index previews are drawn by a runtime of their own, started when the first is
@@ -180,10 +180,10 @@ const runtimeFor = (operation) => operation === "book-front" && !native ? previe
 
 globalThis.AUTHORITIES_OPERATIONS = async (operation, input, { signal, progress, quoteProgress } = {}) => {
   signal?.throwIfAborted();
-  const { ready, post } = runtimeFor(operation);
+  const asked = runtimeFor(operation), { ready, post, pending } = asked;
   await ready;
   signal?.throwIfAborted();
-  if (failure) throw failure;
+  if (asked.failure) throw asked.failure;
   const id = ++nextId;
   let built;
   if (operation === "build") holdBackground(new Promise(resolve => { built = resolve; }));

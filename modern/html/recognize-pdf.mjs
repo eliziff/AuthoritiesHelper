@@ -64,8 +64,8 @@ function useDocument(source, bytes) {
 // As many pages at once as there are recognizers: queued priority pages first, then source order.
 // A page is read once however many passes ask for it, at the highest priority any asks.
 const queue = [], sourceOrder = new Map(), reads = new Map();
-// Sources whose pages have begun, until one has no page queued or being read.
-const started = new Set();
+// Sources whose pages have begun, with how many are being read, until one has no page queued or being read.
+const begun = new Map();
 let running = 0, held = 0;
 /** While the promise is pending, pages no one waits on (none of priority) are not begun. */
 export function holdBackground(promise) {
@@ -101,17 +101,16 @@ function readPage(source, key, bytes, page_index, priority, signal) {
   });
 }
 /** Whether a source's pages are queued behind another source's, none of its own begun. */
-export const recognitionWaiting = (source) => !started.has(source) && queue.some(job => job.source === source);
-const reading = new Map();
+export const recognitionWaiting = (source) => !begun.has(source) && queue.some(job => job.source === source);
 function drain() {
   // A source with no page queued or being read by now has finished.
-  for (const source of started) if (!reading.get(source) && !queue.some(job => job.source === source)) started.delete(source);
+  for (const [source, reading] of begun) if (!reading && !queue.some(job => job.source === source)) begun.delete(source);
   queue.sort((a,b) => Number(b.priority)-Number(a.priority) || a.order-b.order);
   while (running < ocrParallelism() && queue.length && (queue[0].priority || !held)) {
     const job = queue.shift();
-    running += 1; started.add(job.source); reading.set(job.source, (reading.get(job.source) ?? 0) + 1);
+    running += 1; begun.set(job.source, (begun.get(job.source) ?? 0) + 1);
     job.run().then(job.resolve, job.reject).finally(() => {
-      running -= 1; reading.set(job.source, reading.get(job.source) - 1);
+      running -= 1; begun.set(job.source, begun.get(job.source) - 1);
       // Let the source enqueue its next page before selecting the next job.
       setTimeout(drain, 0);
     });

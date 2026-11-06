@@ -12,7 +12,8 @@ const fromHex = v => [1,3,5].map(i=>parseInt(v.slice(i,i+2),16)/255);
 // rendered (canvas + text layer) and far ones are released, and highlights are painted on all pages.
 export function makeViewer(root, onChange, onPageChange) {
   const $ = id => root.querySelector('#'+id);
-  let record, pdf, epoch=0, pages=[], selectedId=null, drawing=false, dragging=null, styling=false, observer, resizeObserver, lastWidth=0, shownPage=0;
+  // `tool`: selecting, drawing boxes, or dragging one out on a page, from a point, its outline shown by `draft`.
+  let record, pdf, epoch=0, pages=[], selectedId=null, tool={kind:'select'}, styling=false, observer, resizeObserver, lastWidth=0, shownPage=0;
   const style = { rgb: DEFAULT_RGB, opacity: DEFAULT_OPACITY };
   function updateHistory(){ $('undo').disabled=!record?.document.undo.length;$('redo').disabled=!record?.document.redo.length; }
   function snapshot(){const d=record.document;d.undo.push(structuredClone(d.marks));if(d.undo.length>40)d.undo.shift();d.redo=[];}
@@ -133,19 +134,19 @@ export function makeViewer(root, onChange, onPageChange) {
     }
     add(fragments,selection.toString());selection.removeAllRanges();
   };
-  $('area-highlight').onclick=()=>{drawing=!drawing;$('page-wrap').classList.toggle('drawing',drawing);$('area-highlight').setAttribute('aria-pressed',String(drawing));};
+  $('area-highlight').onclick=()=>{tool.draft?.remove();tool={kind:tool.kind==='select'?'box':'select'};const drawing=tool.kind==='box';$('page-wrap').classList.toggle('drawing',drawing);$('area-highlight').setAttribute('aria-pressed',String(drawing));};
   function bindDraw(p){
     const point=event=>{const b=p.el.getBoundingClientRect();return[Math.max(0,Math.min(1,(event.clientX-b.left)/b.width)),Math.max(0,Math.min(1,(event.clientY-b.top)/b.height))];};
-    const box=q=>[Math.min(q[0],dragging[0]),Math.min(q[1],dragging[1]),Math.max(q[0],dragging[0]),Math.max(q[1],dragging[1])];
-    let draft;
-    p.draw.onpointerdown=e=>{if(!drawing)return;dragging=point(e);e.currentTarget.setPointerCapture(e.pointerId);draft=document.createElement('div');draft.className='draft-mark';draft.hidden=true;p.draw.append(draft);};
-    p.draw.onpointermove=e=>{if(!dragging||!draft)return;Object.assign(draft.style,rectBox(box(point(e))));draft.hidden=false;};
-    p.draw.onpointerup=e=>{if(!dragging||!draft)return;const r=box(point(e));dragging=null;draft.remove();draft=null;if(r[2]-r[0]>.003&&r[3]-r[1]>.003)add([{pageNumber:p.number,rects:[r]}]);};
-    p.draw.onpointercancel=()=>{dragging=null;draft?.remove();draft=null;};
+    const box=(q,from)=>[Math.min(q[0],from[0]),Math.min(q[1],from[1]),Math.max(q[0],from[0]),Math.max(q[1],from[1])];
+    const dragged=()=>tool.kind==='dragging'&&tool.page===p;
+    p.draw.onpointerdown=e=>{if(tool.kind!=='box')return;const draft=document.createElement('div');draft.className='draft-mark';draft.hidden=true;p.draw.append(draft);tool={kind:'dragging',page:p,from:point(e),draft};e.currentTarget.setPointerCapture(e.pointerId);};
+    p.draw.onpointermove=e=>{if(!dragged())return;Object.assign(tool.draft.style,rectBox(box(point(e),tool.from)));tool.draft.hidden=false;};
+    p.draw.onpointerup=e=>{if(!dragged())return;const r=box(point(e),tool.from);tool.draft.remove();tool={kind:'box'};if(r[2]-r[0]>.003&&r[3]-r[1]>.003)add([{pageNumber:p.number,rects:[r]}]);};
+    p.draw.onpointercancel=()=>{if(!dragged())return;tool.draft.remove();tool={kind:'box'};};
   }
   // Clicking a highlight on the page selects its card; clicking elsewhere clears the selection.
   $('page-wrap').addEventListener('click',e=>{
-    if(drawing||!record||!window.getSelection()?.isCollapsed)return;const p=pageAt(e.clientX,e.clientY);if(!p)return;
+    if(tool.kind!=='select'||!record||!window.getSelection()?.isCollapsed)return;const p=pageAt(e.clientX,e.clientY);if(!p)return;
     const b=p.el.getBoundingClientRect(),x=(e.clientX-b.left)/b.width,y=(e.clientY-b.top)/b.height;
     const hit=[...record.document.marks].reverse().find(m=>m.fragments.some(f=>f.pageNumber===p.number&&f.rects.some(r=>x>=r[0]&&x<=r[2]&&y>=r[1]&&y<=r[3])));
     if((hit?.id??null)!==selectedId){select(hit?.id??null);if(hit)$('highlight-list').querySelector(`[data-mark="${CSS.escape(hit.id)}"]`)?.scrollIntoView({block:'nearest'});}

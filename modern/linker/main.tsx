@@ -1,4 +1,4 @@
-import { useRef, useState } from "react";
+import { useState } from "react";
 import { createRoot } from "react-dom/client";
 import { Download, FileText, Info, Link2, Loader2, X } from "lucide-react";
 import "./linker.css";
@@ -22,11 +22,10 @@ function AuthorityLinker() {
   const [where, setWhere] = useState<"footnotes" | "body">("footnotes");
   const [pinpoints, setPinpoints] = useState<"numbers" | "whole">("numbers");
   const [cases, setCases] = useState<"any" | "neutral">("any");
-  const [progress, setProgress] = useState("");
+  const [job, setJob] = useState<{ request: AbortController; progress: string } | null>(null);
   const [error, setError] = useState("");
   const [linked, setLinked] = useState<Linked | null>(null);
-  const request = useRef<AbortController | null>(null);
-  const busy = !!progress;
+  const busy = !!job;
   const choose = (next?: File) => {
     if (linked) URL.revokeObjectURL(linked.url);
     setLinked(null); setError(""); setFile(next ?? null);
@@ -35,16 +34,17 @@ function AuthorityLinker() {
   };
   const link = async () => {
     if (!file) return;
-    request.current = new AbortController(); setError(""); setProgress("Reading the Word document…");
+    const request = new AbortController();
+    setError(""); setJob({ request, progress: "Reading the Word document…" });
     try {
       const result = await authoritiesOperation("word-hyperlinks" as never, { files: [file], body: where === "body", wholePinpoint: pinpoints === "whole", neutralOnly: cases === "neutral" },
-        { signal: request.current.signal, progress: setProgress });
+        { signal: request.signal, progress: (progress) => setJob((current) => current && { ...current, progress }) });
       const output = result.files![0];
       setLinked({ url: URL.createObjectURL(new Blob([output.bytes as Uint8Array<ArrayBuffer>], { type: output.mimeType })),
         filename: output.filename!, added: (result.data as { added: number }).added });
     } catch (failure) {
-      if (!request.current.signal.aborted) setError(failure instanceof Error ? failure.message : "The document could not be linked.");
-    } finally { request.current = null; setProgress(""); }
+      if (!request.signal.aborted) setError(failure instanceof Error ? failure.message : "The document could not be linked.");
+    } finally { setJob(null); }
   };
   // A Word document dropped anywhere on the page is the one to link; a file dropped elsewhere is not opened in place of
   // the page.
@@ -84,8 +84,8 @@ function AuthorityLinker() {
           onChange={(value) => { choose(file ?? undefined); setCases(value); }} />
         <div className="mt-5 flex flex-wrap items-center gap-2">
           <Button type="button" disabled={!file || busy} onClick={link}>{busy ? <Loader2 className="motion-safe:animate-spin" /> : <Link2 />}Add hyperlinks</Button>
-          {busy && <Button type="button" variant="outline" className="border-gray-400" onClick={() => request.current?.abort()}>Cancel</Button>}
-          <p role="status" aria-live="polite" className="text-sm text-gray-600">{progress}</p>
+          {busy && <Button type="button" variant="outline" className="border-gray-400" onClick={() => job?.request.abort()}>Cancel</Button>}
+          <p role="status" aria-live="polite" className="text-sm text-gray-600">{job?.progress}</p>
         </div>
         {error && <p role="alert" className="mt-3 text-sm text-red-700">{error}</p>}
       </section>
