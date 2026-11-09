@@ -21,6 +21,22 @@ function createAddon(recognize) {
   } }, undefined, recognize);
 }
 
+test('cold and explicitly warmed engines read the same Canadian and US authorities', () => {
+  const addon = createAddon();
+  const request = { text: 'Épine v Rivière, 2034 FC 744 at paras 2–4; 42 U.S.C. § 1983; 123 F.3d 456 (1997).',
+    offsetUnit: 'utf16' };
+  try {
+    const cold = addon.citationEngineCall('extract', request);
+    assert.equal(cold.citations.length, 3);
+    const keys = cold.citations.filter(citation => citation.authority === 'case').map(citation => citation.key);
+    assert.ok(keys.length && keys.every(Boolean));
+    assert.deepEqual(addon.a2ajAliasGroups('/not-installed/a2aj.sqlite', keys).map(group => group.keys),
+      keys.map(key => [key]));
+    addon.citationEngineCall('warm', {});
+    assert.deepEqual(addon.citationEngineCall('extract', request), cold);
+  } finally { addon.recycle(); }
+});
+
 test('opens and reopens a PDF prepared with the host recognizer without a native OCR provider', async () => {
   const addon = createAddon(async () => { throw new Error('A text PDF needs no recognition'); });
   try {

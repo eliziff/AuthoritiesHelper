@@ -61,10 +61,7 @@ async function loadEngine(asset) {
   fs.writeFileSync(ENGINE_PATH, "");
 }
 
-// A page whose operations bring their own warm-up (Authority Linker's: a small document through its one operation)
-// compiles the engine and builds what its first document would while it waits for one, so that document costs what
-// any other does. The first operation to arrive stops it; a warm-up that fails leaves the first document to build
-// everything, as before. A page without one compiles the engine at its first operation.
+// A product with its own preparation (Authority Linker) builds it before its first document arrives.
 const warming = new AbortController();
 async function warmEngine() {
   if (!operations["warm-up"]) return;
@@ -80,9 +77,10 @@ const active = new Map();
 async function handle({ id, operation, input }) {
   const controller = new AbortController();
   active.set(id, controller);
-  warming.abort();
+  const needsEngine = !["capabilities", "mount-store", "alr-model", "alr-source-keys"].includes(operation);
+  if (needsEngine) warming.abort();
   try {
-    if (!["mount-store", "alr-model", "alr-source-keys"].includes(operation)) await (engineReady ??= loadEngine(engineAsset));
+    if (needsEngine) await (engineReady ??= loadEngine(engineAsset));
     controller.signal.throwIfAborted();
     const result = await operations[operation](input, { signal: controller.signal,
       progress: message => self.postMessage({ type: "progress", id, message }),

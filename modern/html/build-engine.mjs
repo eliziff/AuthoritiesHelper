@@ -19,7 +19,7 @@ const repo = path.resolve(process.env.BEAVER_CHECKOUT || path.join(import.meta.d
 const manifest = path.join(repo, "native/legal-structure-node/Cargo.toml");
 const target = "wasm32-wasip1";
 // Built in the environment every build of the workspace shares (scripts/cargo.mjs), into its one target folder.
-const env = cargoEnv(repo), targetDir = env.CARGO_TARGET_DIR;
+const env = cargoEnv(repo, target), targetDir = env.CARGO_TARGET_DIR;
 // The engine reads the local A2AJ store with SQLite, whose C compiles with wasi-sdk's clang; the Word-only one has neither.
 if (!lite && !word) {
   const sdk = process.env.WASI_SDK_PATH;
