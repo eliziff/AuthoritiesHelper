@@ -36,13 +36,13 @@ self.onmessage = async ({ data: { id, module, bytes, request, cache } }) => {
         panic: () => stderr.split(/panicked at [^\n]*\n/u).at(-1).trim().split("\n")[0] ?? "" };
     });
     // The citation grammars one short citation reaches, as this engine seldom reads citations.
-    addon.citationEngineCall("extract", JSON.stringify({ text: "R v Oakes, [1986] 1 SCR 103", offsetUnit: "utf16",
-      options: { resolve: false } }));
+    addon.citationEngineCall("extract", { text: "R v Oakes, [1986] 1 SCR 103", offsetUnit: "utf16",
+      options: { resolve: false } });
     // Ready what a PDF's derivation builds on first use before the first PDF arrives: the cues its layout
     // reads, then everything else one small PDF reaches. Its cache files are dropped.
     warming = (async () => {
       try {
-        addon.citationEngineCall("warm", JSON.stringify({ part: "layout" }));
+        addon.citationEngineCall("warm", { part: "layout" });
         await addon.preparePdfDocument(warmupPdf(), {});
       } catch {}
       volume.reset();

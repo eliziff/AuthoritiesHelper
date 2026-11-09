@@ -57,19 +57,9 @@ export const localOnly = {
     build.onResolve({ filter: /^\.\/jobQueue$/ }, ({ importer }) =>
       slash(importer).endsWith("/src/lib/providerPdfLibraryBridge.ts")
         ? { path: "jobs", namespace: "authorities-local" } : null);
-    build.onResolve({ filter: /^\.\/spreadsheet$/ }, ({ importer }) =>
-      slash(importer).endsWith("/src/lib/documentProjectionService.ts")
-        ? { path: "spreadsheet", namespace: "authorities-local" } : null);
-    build.onResolve({ filter: /^\.\/emailText$/ }, ({ importer }) =>
-      slash(importer).endsWith("/src/lib/documentProjectionService.ts")
-        ? { path: "email", namespace: "authorities-local" } : null);
-    build.onLoad({ filter: /.*/, namespace: "authorities-local" }, ({ path: name }) => ({
+    build.onLoad({ filter: /.*/, namespace: "authorities-local" }, () => ({
       loader: "js",
-      contents: name === "email"
-          ? "export const extractEmailText=async()=>{throw new Error('Authorities accepts PDF and Word files only')};"
-        : name === "spreadsheet"
-          ? "const no=async()=>{throw new Error('Authorities accepts PDF and Word files only')};export const spreadsheetToLLMStructure=no,spreadsheetToLLMText=no;"
-        : "export const enqueueJob = async () => { throw new Error('Jobs are unavailable in standalone Authorities'); };",
+      contents: "export const enqueueJob = async () => { throw new Error('Jobs are unavailable in standalone Authorities'); };",
     }));
   },
 };
