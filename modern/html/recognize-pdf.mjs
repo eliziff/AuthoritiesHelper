@@ -170,8 +170,8 @@ export async function readRecognizedText(sourceSha256, pages) {
   return {pages:cached.map(page=>{
     // Stable page objects keep OCR progress from rebuilding existing selection layers.
     if (!textPages.has(page)) textPages.set(page, {
-      pageNumber:page.page_index+1,width:page.width,height:page.height,
-      lines:page.lines.map((line,index)=>({id:String(index),text:line.text,rect:line.bbox,words:[]})),
+      number:page.page_index+1,width:page.width,height:page.height,
+      lines:page.lines.map((line,index)=>({id:String(index),text:line.text,bbox:line.bbox,words:[]})),
     });
     return textPages.get(page);
   })};

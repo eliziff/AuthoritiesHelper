@@ -61,11 +61,15 @@ test('retains the host recognition when a scan is opened and restored by cache k
       pdf: { cacheDir: '/cache', ocr: { provider: 'indra', settings: { model_pack: '/not-installed' } } } };
     const document = await addon.openSource(bytes, request);
     const summary = addon.pdfDocumentSummary(document);
+    assert.deepEqual(summary.ocrRoutedPages, [0]);
+    const recognizedText = addon.pdfRecognizedText(document, [1]);
+    assert.match(recognizedText[0].lines[0].text, /written notice before refusing a permit/);
     assert.match(addon.pdfPageTexts(document)[0], /written notice before refusing a permit/);
     addon.recycle();
     const reopened = await addon.openSource(undefined, { ...request,
       pdf: { ...request.pdf, cacheKey: summary.cacheKey } });
     assert.match(addon.pdfPageTexts(reopened)[0], /written notice before refusing a permit/);
+    assert.deepEqual(addon.pdfRecognizedText(reopened, [1]), recognizedText);
     assert.equal(recognized, 1);
   } finally { addon.recycle(); }
 });
