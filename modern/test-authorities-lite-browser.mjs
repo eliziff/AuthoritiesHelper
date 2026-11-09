@@ -24,7 +24,9 @@ try {
   await expect(page.getByRole('button',{name:'Upload',exact:true})).toBeEnabled({timeout:30000});
   const chooser=page.waitForEvent('filechooser');
   await page.getByRole('button',{name:'Upload',exact:true}).click();
-  await (await chooser).setFiles(path.resolve(process.argv[3]));
+  // The picker remains open while any pending paste parse finishes, as it does for a person choosing a file.
+  const picked=await chooser;await page.waitForTimeout(400);
+  await picked.setFiles(path.resolve(process.argv[3]));
   await page.getByRole('button',{name:'Review',exact:true}).click({timeout:90000});
   if(process.env.LITE_TEST_AUDIT){
     const audit=await page.evaluate(async()=>{
@@ -98,6 +100,7 @@ try {
   // A PDF uploaded on a row is taken as given; one added to the list goes only to the authority it opens with.
   for(const citation of ['2021 SCC 1', '[2022] 3 SCR 999']) {
     await page.getByRole('textbox',{name:'List of citations'}).fill(citation);
+    await page.waitForFunction(c=>AuthoritiesApp.records.some(r=>r.citation===c),citation);
     const chooseWrong=page.waitForEvent('filechooser');
     await page.getByText('Click or drag to add PDFs').click();
     await (await chooseWrong).setFiles(path.resolve(process.argv[3]));

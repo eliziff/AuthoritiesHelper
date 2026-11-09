@@ -10,7 +10,7 @@ import {pdfParser} from '../html/pdf-parse-pool.mjs';
 
 // Application state lives outside React so long-running work mutates it directly; emit() re-renders.
 // `run` is the one operation under way, what stops it and the record it is on; null when nothing is.
-const records=[],listeners=new Set();let version=0,engine,call,run=null,activeRecord,message='Loading the local parser…',paste='';
+const records=[],listeners=new Set();let version=0,engine,call,run=null,activeRecord,message='Loading the local parser…',paste='',parseTimer;
 const emit=()=>{version++;for(const l of listeners)l();};
 const notice=text=>{message=text;emit();};
 const settings=()=>({url:DEFAULT_SERVICE_URL});
@@ -23,6 +23,7 @@ function rowLine(record){if(record.progress||!record.document)return record.prog
 function begin(){run={controller:new AbortController(),record:null};emit();return run;}function end(){run=null;emit();}
 let pickPdfs=()=>{},pickFolder=()=>{};
 async function parse(){
+ clearTimeout(parseTimer);
  if(!engine||run)return;
  begin();
  try{
@@ -223,9 +224,9 @@ function ViewerShell(){
 
 function App(){
  useSyncExternalStore(l=>{listeners.add(l);return()=>listeners.delete(l);},()=>version);
- const pdfInput=useRef(null),folderInput=useRef(null),fetchSettings=useRef(null),folderAccess=useRef(null),timer=useRef(0),[over,setOver]=useState(false),[text,setText]=useState(paste);
+ const pdfInput=useRef(null),folderInput=useRef(null),fetchSettings=useRef(null),folderAccess=useRef(null),[over,setOver]=useState(false),[text,setText]=useState(paste);
  pickPdfs=()=>pdfInput.current?.click();pickFolder=()=>folderInput.current?.click();askFolder=()=>folderAccess.current?.showModal();
- const onPaste=value=>{setText(value);paste=value;clearTimeout(timer.current);timer.current=setTimeout(()=>parse().catch(e=>notice(e.message)),300);};
+ const onPaste=value=>{setText(value);paste=value;clearTimeout(parseTimer);parseTimer=setTimeout(()=>parse().catch(e=>notice(e.message)),300);};
  const ready=records.filter(r=>r.enabled&&r.document).length,busy=!!run,watched=watching.kind==='watching'?watching.handle:null;
  return <div className="min-h-dvh bg-app-background">
   <header className="mx-auto flex min-h-14 w-full max-w-6xl flex-wrap items-center justify-between gap-3 px-4 py-2 sm:px-6 lg:pb-4 lg:pt-5.5">
