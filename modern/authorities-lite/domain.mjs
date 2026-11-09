@@ -1,6 +1,5 @@
 // MIT. Citation recognition and structural boundaries belong to the shared Rust engine.
 import { citationCall, extractCitations } from './engine.mjs';
-import { resolvePrintedPages } from '../../../shared/pdf-page-binding.mjs';
 export { canliiFileCitation } from '../../../shared/folder-pdf-match.mjs';
 export const key = (text, engine) => citationCall(engine, 'keyForText', { text: String(text || '') }).key;
 /** The style of cause a decision prints before its own citation, as a CanLII PDF opens: "Citation: Pell v
@@ -39,39 +38,64 @@ export function parseInstructions(text, engine) {
   }
   return [...records.values()];
 }
-export function findTargets(document, targets) {
-  const { nodes, text, lines } = document;
-  return targets.map(target => {
-    let selected = [];
+export async function findTargets(document, targets, engine) {
+  const requests = [], findings = Array(targets.length), items = new Map();
+  let outline, text;
+  for (const [index, target] of targets.entries()) {
     if (target.kind === 'page') {
-      const indices=resolvePrintedPages(String(target.value),document.pageBindings||[]);
-      return indices.length?{target,status:'unlocated',pdfPage:indices[0]+1,
-        message:`Printed page mapped to PDF ${indices.map(index=>index+1).join(', ')}; open it to mark the passage.`}
-        :{target,status:'unlocated',message:'Printed page could not be mapped; use the PDF page controls to add a mark.'};
+      const pages = engine.pdfPrintedPages(document.native, document.citations, [String(target.value)])[0];
+      findings[index] = pages.length ? { target, status: 'unlocated', pdfPage: pages[0],
+        message: 'Printed page mapped to PDF ' + pages.join(', ') + '; open it to mark the passage.' }
+        : { target, status: 'unlocated', message: 'Printed page could not be mapped; use the PDF page controls to add a mark.' };
+      continue;
     }
-    const matching = nodes.filter(n => n.kind === 'paragraph' && [n.label, ...(n.aliases || [])].some(l => l === `par${target.value}`));
-    if (matching.length !== 1) return { target, status: 'unlocated', message: matching.length ? 'Repeated paragraph address needs review.' : 'Paragraph address was not confidently located.' };
-    let { start, end } = matching[0].range;
+    const request = { id: String(index), locatorKind: 'paragraph', locator: String(target.value) };
     if (target.item) {
-      // The structure's own numbered items of the paragraph's lists: a unique one runs to the next item, or the paragraph's end.
-      const within = new Set([matching[0].id]);
-      for (const n of nodes) if (within.has(n.parent_id)) within.add(n.id);
-      const items = nodes.filter(n => n.kind === 'list_item' && within.has(n.id)).sort((a, b) => a.range.start - b.range.start);
-      const hits = items.filter(n => n.label?.replace(/^\(|[.)]$/g, '') === target.item);
-      if (hits.length !== 1) return { target, status: 'unlocated', message: `Paragraph found; item ${target.item} needs review.` };
-      start = hits[0].range.start;
-      end = items.find(n => n.range.start > start)?.range.start ?? end;
+      const paragraphs = engine.readDocumentRange(document.native, 'paragraph', String(target.value), String(target.value), 0)?.selected ?? [];
+      outline ??= engine.documentOutline(document.native);
+      // Both outline and passage ranges address the query text. Raw node extents address the source text.
+      const below = index => {
+        let end = index + 1;
+        while (end < outline.length && outline[end].level > outline[index].level) end++;
+        return outline.slice(index + 1, end);
+      };
+      const candidates = paragraphs.flatMap(paragraph => {
+        const index = outline.findIndex(entry => entry.kind === 'paragraph'
+          && paragraph.ranges.some(range => range.start <= entry.start && entry.start < range.end));
+        return index < 0 ? [] : below(index).filter(entry => entry.kind === 'list_item');
+      });
+      const matching = candidates.filter(entry => entry.label?.replace(/^\(|[.)]$/g, '') === target.item);
+      if (matching.length !== 1) {
+        findings[index] = { target, status: 'unlocated', message: 'Paragraph found; item ' + target.item + ' needs review.' };
+        continue;
+      }
+      const start = matching[0].start;
+      const end = Math.max(matching[0].end, ...below(outline.indexOf(matching[0])).map(entry => entry.end));
+      text ??= engine.documentText(document.native);
+      const excerpt = text.slice(start, end).trim();
+      items.set(index, excerpt);
+      request.exactQuotes = [excerpt];
     }
-    selected = lines.filter(l => l.end > start && l.start < end && l.text.trim() && !l.excluded);
-    if (!selected.length) return { target, status: 'unlocated', message: 'The paragraph has no reliable page geometry.' };
-    const fragments = [];
-    for (const line of selected) {
-      let fragment = fragments.find(f => f.pageNumber === line.pageNumber);
-      if (!fragment) fragments.push(fragment = { pageNumber: line.pageNumber, rects: [] });
-      fragment.rects.push(line.rect);
+    requests.push(request);
+  }
+  if (requests.length) {
+    const result = await engine.pdfPassageGeometry(document.native, requests);
+    for (const placed of result.targets) {
+      const index = Number(placed.id), target = targets[index], quote = placed.quotes[0];
+      const selected = target.item ? quote?.fragments ?? (quote?.pageNumber ? [{ pageNumber: quote.pageNumber, rects: quote.rects }] : [])
+        : placed.pages.map(page => ({ pageNumber: page.pageNumber, rects: page.passageRects }));
+      const fragments = selected.map(fragment => {
+        const page = placed.pages.find(page => page.pageNumber === fragment.pageNumber);
+        return { pageNumber: fragment.pageNumber, rects: fragment.rects.map(rect => rect.map((value, coordinate) =>
+          Math.max(0, Math.min(1, value / (coordinate % 2 ? page.height : page.width))))) };
+      }).filter(fragment => fragment.rects.length);
+      const found = placed.status === 'found' && (!target.item || quote?.status === 'found') && fragments.length;
+      findings[index] = found ? { target, status: 'found', fragments,
+        excerpt: (items.get(index) ?? placed.pages.map(page => page.text).join('\n')).slice(0, 2000) }
+        : { target, status: 'unlocated', message: 'Paragraph address or page geometry was not confidently located.' };
     }
-    return { target, status: 'found', fragments, excerpt: text.slice(start, end).trim().slice(0, 2000) };
-  });
+  }
+  return findings;
 }
 export function initialMarks(findings) {
   return findings.filter(f => f.status === 'found').map((f, i) => ({ id: `auto-${i}-${f.target.value}`, kind: 'highlight', origin: 'automatic', label: targetLabel(f.target),

@@ -21,10 +21,34 @@ try {
   }
   await page.goto(url);
   await page.getByRole('textbox',{name:'List of citations'}).fill(process.env.LITE_TEST_CITATION || '2011 SCC 58 at para 83');
+  await expect(page.getByRole('button',{name:'Upload',exact:true})).toBeEnabled({timeout:30000});
   const chooser=page.waitForEvent('filechooser');
   await page.getByRole('button',{name:'Upload',exact:true}).click();
   await (await chooser).setFiles(path.resolve(process.argv[3]));
   await page.getByRole('button',{name:'Review',exact:true}).click({timeout:90000});
+  if(process.env.LITE_TEST_AUDIT){
+    const audit=await page.evaluate(async()=>{
+      const engine=AuthoritiesApp.engine, document=AuthoritiesApp.records.find(record=>record.document).document;
+      return {text:engine.documentText(document.native),outline:engine.documentOutline(document.native),
+        reading:engine.queryPdfDocument(document.native,{locator_kind:'paragraph',locator:'2'}),
+        recognized:engine.pdfRecognizedText(document.native,[1]),
+        geometry:await engine.pdfPassageGeometry(document.native,[{id:'paragraph2',locatorKind:'paragraph',locator:'2'}])};
+    });
+    await fs.writeFile(path.resolve(process.env.LITE_TEST_AUDIT),JSON.stringify(audit,null,2)+'\n');
+  }
+  if(process.env.LITE_TEST_AUTO==='1'){
+    const findings=await page.evaluate(()=>AuthoritiesApp.records.find(record=>record.document)?.document.findings);
+    assert(findings?.length&&findings.every(finding=>finding.status==='found'),
+      'requested paragraphs have automatic geometry: '+JSON.stringify(findings));
+  }
+  if(process.env.LITE_TEST_TEXT){
+    const text=await page.evaluate(()=>AuthoritiesApp.engine.documentText(AuthoritiesApp.records.find(record=>record.document).document.native));
+    assert(text.includes(process.env.LITE_TEST_TEXT),'the native reading retains the source text');
+  }
+  if(process.env.LITE_TEST_EXCERPT){
+    const excerpts=await page.evaluate(()=>AuthoritiesApp.records.find(record=>record.document).document.findings.map(finding=>finding.excerpt||'').join('\n'));
+    assert(excerpts.includes(process.env.LITE_TEST_EXCERPT),'paragraph geometry retains the beginning of the passage');
+  }
   await expect(page.locator('#page-wrap .pdf-page canvas').first()).toBeVisible({timeout:30000});
   assert(await page.locator('#page-scroll').evaluate(e=>e.clientHeight)>500);
   await page.getByLabel(/^PDF page, /).fill(String(target));await page.getByLabel(/^PDF page, /).press('Enter');
@@ -53,7 +77,9 @@ try {
   await page.locator('#undo').click();await expect(page.locator('#highlight-list .highlight-row')).toHaveCount(before);
   await page.locator('#redo').click();await expect(page.locator('#highlight-list .highlight-row')).toHaveCount(before+1);
   const download=page.waitForEvent('download');await page.locator('#viewer-download').click();
-  const output=await PDFDocument.load(await fs.readFile(await (await download).path()));
+  const exported=await fs.readFile(await (await download).path());
+  if(process.env.LITE_TEST_OUTPUT)await fs.writeFile(path.resolve(process.env.LITE_TEST_OUTPUT),exported);
+  const output=await PDFDocument.load(exported);
   assert(output.getPage(target-1).node.Annots()?.asArray().some(ref=>output.context.lookup(ref,PDFDict).get(PDFName.of('Subtype'))?.toString()==='/Highlight'));
   for(const ref of output.getPage(target-1).node.Annots()?.asArray() ?? []) {
     const mark=output.context.lookup(ref,PDFDict);

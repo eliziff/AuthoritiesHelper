@@ -22,7 +22,7 @@ const SUBSTITUTES = {
   undici: own("undici.mjs"),
 };
 
-const browserRuntime = (substitutes) => ({
+export const browserRuntime = (substitutes = SUBSTITUTES) => ({
   name: "authorities-browser-runtime",
   setup(build) {
     build.onResolve({ filter: /[\\/]pdfProfile$/ }, () => ({ path: own("pdf-profile.mjs") }));

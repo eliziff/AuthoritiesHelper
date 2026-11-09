@@ -1,4 +1,4 @@
-import { getDocument, GlobalWorkerOptions, Util, OPS } from 'pdfjs-dist/build/pdf.mjs';
+import { getDocument, GlobalWorkerOptions } from 'pdfjs-dist/build/pdf.mjs';
 import { PDFDocument } from 'pdf-lib';
 import * as pdfLib from 'pdf-lib';
 import { createSearchablePdf } from '../../../legal-browser-ocr/pdf-export.js';
@@ -7,165 +7,117 @@ import { cropToPdfTransform } from '../../../legal-browser-ocr/text-layer.js';
 import { recognizePage } from './ocr.mjs';
 import { assetURL } from '../browser-ocr/assets.mjs';
 import { findTargets, initialMarks } from './domain.mjs';
-import { caller, extractCitations } from './engine.mjs';
-import { rotatedMarginText, verifyIdentity } from '../../../shared/folder-pdf-match.mjs';
+import { caller } from './engine.mjs';
+import { verifyIdentity } from '../../../shared/folder-pdf-match.mjs';
 import { ANNOTATION_SCHEMA, decodeAnnotationSet } from '../../../shared/pdf-annotations.mjs';
 import { writeAuthorityAnnotations } from '../../../shared/pdf-annotation-writer.mjs';
-import { reporterMarginLabels, resolvePdfPagination } from '../../../shared/pdf-page-binding.mjs';
 import { removeActiveContent } from '../../../shared/runtime/pdfAssembly.mjs';
 import { dropUnreachable } from '../../../shared/runtime/authoritiesBook.mjs';
 
 export async function hash(bytes) { return Array.from(new Uint8Array(await crypto.subtle.digest('SHA-256', bytes)), b => b.toString(16).padStart(2, '0')).join(''); }
-export const normalize = s => String(s).normalize('NFKC').replace(/\s+/g, ' ').trim();
-const union = (a, b) => [Math.min(a[0], b[0]), Math.min(a[1], b[1]), Math.max(a[2], b[2]), Math.max(a[3], b[3])];
-const clamp = v => Math.max(0, Math.min(1, v));
+const clamp = value => Math.max(0, Math.min(1, value));
+const CACHE_DIRECTORY = '/tmp/lite-pdf-cache';
+
+// PDF.js draws the original and provides its interactive selection layer; the Rust parser reads it.
 export async function openPdf(data) {
-  // A direct data-URL worker also works in downloaded file:// HTML.
   GlobalWorkerOptions.workerPort ||= new Worker(assetURL('pdfWorker'), { type: 'module' });
   return getDocument({ data: new Uint8Array(data).slice(), isEvalSupported: false, useSystemFonts: true }).promise;
 }
-function itemGeometry(item, style, viewport) {
-  const t=Util.transform(viewport.transform,item.transform);
-  const height=Math.hypot(t[2],t[3])||Math.abs(item.height*viewport.scale);
-  if(!(height>0))return null;
-  const angle=Math.atan2(t[1],t[0]),ascent=style.ascent??(style.descent?1+style.descent:.8);
-  const width=Math.abs(item.width*viewport.scale),ux=Math.cos(angle),uy=Math.sin(angle),vx=Math.sin(angle),vy=-Math.cos(angle);
-  const points=[[0,ascent*height],[width,ascent*height],[0,-(1-ascent)*height],[width,-(1-ascent)*height]].map(([x,y])=>[t[4]+ux*x+vx*y,t[5]+uy*x+vy*y]);
-  const rect=[Math.min(...points.map(p=>p[0]))/viewport.width,Math.min(...points.map(p=>p[1]))/viewport.height,
-    Math.max(...points.map(p=>p[0]))/viewport.width,Math.max(...points.map(p=>p[1]))/viewport.height].map(clamp);
-  return rect[2]>rect[0]&&rect[3]>rect[1]?{rect,baseline:t[5],height}:null;
-}
-export function nativeLines(content, viewport, pageNumber) {
-  const output=[];let active;
-  // Reading indentation is rotation-free; highlight geometry stays in the visible rotated frame.
-  const readingViewport=viewport.rotation?viewport.clone({rotation:0}):viewport;
-  for(const item of content.items){
-    if(!('str' in item))continue;
-    if(!item.str.trim()){if(item.hasEOL)active=undefined;continue;}
-    const style=content.styles[item.fontName]||{},physical=itemGeometry(item,style,viewport);
-    const logical=readingViewport===viewport?physical:itemGeometry(item,style,readingViewport);
-    if(!physical||!logical)continue;
-    const {height,baseline}=logical,layoutRect=logical.rect;
-    const sameLine=active&&Math.abs(active.baseline-baseline)<height*.25&&layoutRect[0]>=active.layoutRect[0]-.005&&
-      (layoutRect[0]-active.layoutRect[2])*readingViewport.width<height*3;
-    const run={text:item.str,rect:physical.rect,layoutRect,source:'native',pageNumber};
-    if(sameLine){
-      const gap=(layoutRect[0]-active.layoutRect[2])*readingViewport.width;
-      active.text+=`${gap>height*.15&&!/\s$/.test(active.text)?' ':''}${item.str}`;
-      active.rect=union(active.rect,physical.rect);active.layoutRect=union(active.layoutRect,layoutRect);active.runs.push(run);
-    }else{active={...run,baseline,runs:[run]};output.push(active);}
-    if(item.hasEOL)active=undefined;
-  }
-  return output;
-}
-async function rendered(page, scale = OCR_DPI / 72) {
-  let viewport = page.getViewport({ scale });
-  if (viewport.width*viewport.height > 12_000_000) viewport=page.getViewport({scale:scale*Math.sqrt(12_000_000/(viewport.width*viewport.height))});
-  const canvas=document.createElement('canvas');canvas.width=Math.ceil(viewport.width);canvas.height=Math.ceil(viewport.height);
-  await page.render({canvasContext:canvas.getContext('2d',{willReadFrequently:true}),viewport}).promise;
-  return {canvas,viewport};
-}
-function hasInk(canvas) {
-  const small=document.createElement('canvas');small.width=160;small.height=Math.max(1,Math.round(160*canvas.height/canvas.width));
-  const ctx=small.getContext('2d',{willReadFrequently:true});ctx.drawImage(canvas,0,0,small.width,small.height);
-  const p=ctx.getImageData(0,0,small.width,small.height).data;
-  let dark=0;for(let i=0;i<p.length;i+=4)if(p[i]+p[i+1]+p[i+2]<630)dark++;
-  small.width=small.height=1;return dark>12;
-}
-export function assembleText(pages) {
-  const repeated=new Map();
-  const runningKey = line => {
-    const text = normalize(line.text);
-    if (/^\s*(?:\[\d+\]|\d+[.)])\s+/.test(text)) return null;
-    return /^(?:page\s+)?[-–—]?\s*\d+\s*[-–—]?$/i.test(text) ? '#page-number' : text;
-  };
-  for(const p of pages)for(const l of p.lines){const box=l.layoutRect||l.rect;if(box[1]<.075||box[3]>.935){const k=runningKey(l);if(k===null)continue;let set=repeated.get(k);if(!set)repeated.set(k,set=new Set());set.add(p.number);}}
-  let text='';const lines=[];
-  for(const page of pages){
-    const xValues=page.lines.filter(l=>l.text.trim()).map(l=>(l.layoutRect||l.rect)[0]).sort((a,b)=>a-b);const left=xValues[Math.floor(xValues.length*.2)]||0;
-    const firstAddress=page.lines.findIndex(l=>/^\s*(?:\[\d+\]|\d+[.)])\s+/.test(l.text));
-    for(const [index,line] of page.lines.entries()){
-      const box=line.layoutRect||line.rect,token=runningKey(line);
-      const inRunningBand=(box[1]<.075&&(token==='#page-number'||(firstAddress>=0&&index<firstAddress)))||(box[3]>.935&&token==='#page-number');
-      const running=inRunningBand&&(repeated.get(token)?.size||0)>=Math.max(2,Math.ceil(pages.length*.5));
-      if(running)continue;
-      const indent=Math.max(0,Math.min(12,Math.round((box[0]-left)*60)));
-      const start=text.length;text+=' '.repeat(indent)+line.text+'\n';lines.push({...line,start,end:text.length-1});
-    }
-    text+='\n';
-  }
-  return {text,lines};
-}
-// Folder discovery reads at most two native-text pages and never renders or recognizes.
-export async function inspectOpening(data) {
-  const pdf=await openPdf(data),pages=[];
-  try {if(pdf.numPages>2000)throw new Error('PDF exceeds the 2,000-page limit.');for(let n=1;n<=Math.min(2,pdf.numPages);n++){
-    const page=await pdf.getPage(n),viewport=page.getViewport({scale:1}),content=await page.getTextContent();
-    pages.push({number:n,width:viewport.width,height:viewport.height,lines:nativeLines(content,viewport,n),
-      marginText:rotatedMarginText(content.items,viewport,Util),ocr:false});
-    page.cleanup();
-  }return {pdf,pages};}catch(error){await pdf.destroy();throw error;}
-}
-export async function inspectPdf(data, engine, progress=()=>{}, signal, expectedRecord, options={}) {
-  if(data.byteLength>100*1024*1024)throw new Error('PDF exceeds the 100 MiB limit.');
-  const pdf=options.prepared?.pdf||await openPdf(data), pages=[], ocrPages=[];
-  if(pdf.numPages>2000){await pdf.destroy();throw new Error('PDF exceeds the 2,000-page limit.');}
+
+// Recognition is a host capability. The parser chooses the pages and owns their resulting structure.
+export async function recognizePdf(data, sourceSha256, pages, signal, completed = () => {}) {
+  const pdf = await openPdf(data), recognized = [];
   try {
-    for(let n=1;n<=pdf.numPages;n++){
-      signal?.throwIfAborted();progress(`Reading page ${n} of ${pdf.numPages}`);
-      const page=await pdf.getPage(n),viewport=page.getViewport({scale:1});
-      const prepared=options.prepared?.pages[n-1],content=prepared?null:await page.getTextContent();
-      const native=prepared?prepared.lines:nativeLines(content,viewport,n);let lines=native,ocr=null;
-      const marginText=prepared?prepared.marginText:n<=2?rotatedMarginText(content.items,viewport,Util):'';
-      const useful=native.reduce((sum,l)=>sum+(l.text.match(/[\p{L}\p{N}]/gu)?.length||0),0);
-      const body=native.filter(l=>l.rect[1]>.1&&l.rect[3]<.9).reduce((sum,l)=>sum+l.text.length,0);
-      let hasImage=false;
-      if(options.recognize!==false&&body<40&&useful>=60){const ops=await page.getOperatorList();hasImage=ops.fnArray.some(fn=>[OPS.paintImageXObject,OPS.paintInlineImageXObject,OPS.paintImageMaskXObject,OPS.paintImageXObjectRepeat].includes(fn));}
-      if(options.recognize!==false&&(useful<60||(body<40&&hasImage))){
-        const view=await rendered(page);
-        try {
-          if(hasInk(view.canvas)){
-            progress(`Recognizing page ${n} of ${pdf.numPages} · Balanced`);
-            const recognized=await recognizePage(view.canvas,signal);
-            const normalized = recognized.filter(l=>!native.some(a=>normalize(a.text)===normalize(l.text)&&Math.abs(a.rect[1]-l.y/view.viewport.height)<.04));
-            ocr={lines:normalized,transform:cropToPdfTransform(view.viewport.transform,null,view.canvas.width,view.canvas.height)};
-            const measured=normalized.map(l=>({text:l.text,pageNumber:n,source:'ocr',rect:[l.x/view.viewport.width,l.y/view.viewport.height,(l.x+l.width)/view.viewport.width,(l.y+l.height)/view.viewport.height].map(clamp)}));
-            lines=[...native,...measured].sort((a,b)=>a.rect[1]-b.rect[1]||a.rect[0]-b.rect[0]);
-          }
-        }finally{view.canvas.width=view.canvas.height=1;}
-      }
-      pages.push({number:n,width:viewport.width,height:viewport.height,lines,marginText,ocr:!!ocr});
-      ocrPages.push(ocr||{lines:[],transform:[1,0,0,1,0,0]});page.cleanup();
-      if(n===1&&expectedRecord&&options.verify!==false)verifyIdentity(pages,expectedRecord,caller(engine));
-      await new Promise(resolve=>setTimeout(resolve,0));
+    for (const page_index of pages) {
+      signal?.throwIfAborted();
+      const page = await pdf.getPage(page_index + 1), physical = page.getViewport({ scale: 1 });
+      const scale = Math.min(OCR_DPI / 72, Math.sqrt(12_000_000 / (physical.width * physical.height)));
+      const viewport = page.getViewport({ scale });
+      const canvas = document.createElement('canvas');
+      canvas.width = Math.ceil(viewport.width); canvas.height = Math.ceil(viewport.height);
+      try {
+        await page.render({ canvasContext: canvas.getContext('2d', { willReadFrequently: true }), viewport }).promise;
+        const lines = await recognizePage(canvas, signal);
+        const x = value => clamp(value / canvas.width) * physical.width;
+        const y = value => clamp(value / canvas.height) * physical.height;
+        recognized.push({ page_index, width: physical.width, height: physical.height,
+          lines: lines.map(line => ({ text: line.text, confidence: .5,
+            bbox: [x(line.x), y(line.y), x(line.x + line.width), y(line.y + line.height)] })) });
+        completed(recognized.length);
+      } finally { canvas.width = canvas.height = 1; page.cleanup(); }
     }
-    const starts=expectedRecord?[...new Set(expectedRecord.aliases.flatMap(alias=>extractCitations(engine,alias))
-      .filter(c=>c.form==='full'&&c.format==='reporter'&&/^\d+$/u.test(c.fields?.page||''))
-      .map(c=>Number(c.fields.page)))]:[];
-    const observed=reporterMarginLabels(Array(pdf.numPages).fill(null),starts,pages.slice(0,3).map(page=>({
-      pageNumber:page.number,width:page.width,height:page.height,lines:page.lines.map(line=>({text:line.text,words:[],
-        rect:(line.layoutRect||line.rect).map((value,index)=>value*(index%2?page.height:page.width))}))
-    })),(text,page)=>extractCitations(engine,text).some(c=>c.form==='full'&&c.format==='reporter'&&c.fields?.page===page));
-    const pageBindings=resolvePdfPagination(observed,await pdf.getPageLabels()||[],starts);
-    const pageLabels=pageBindings.map(binding=>binding.label);
-    const assembled=assembleText(pages),sourceSha256=await hash(data);
-    progress('Locating requested passages');
-    const structure=engine({op:'structure',input:{provider:'pdf',citation:expectedRecord?.citation||'Uploaded PDF',source_kind:'cases',text:assembled.text}});
-    return {data:new Uint8Array(data),pages,ocrPages,pageLabels,pageBindings,sourceSha256,...assembled,nodes:structure.nodes};
-  }finally{await pdf.destroy();}
+    signal?.throwIfAborted();
+    return { source_sha256: sourceSha256, pages: recognized };
+  } finally { await pdf.destroy(); }
 }
-export function attachFindings(document,record,engine){
-  document.findings=findTargets(document,record.targets);document.marks=initialMarks(document.findings);document.undo=[];document.redo=[];
+
+async function readPdf(data, engine, { recognize = false, signal, progress = () => {} } = {}) {
+  signal?.throwIfAborted();
+  const sourceSha256 = await hash(data);
+  const summary = await engine.preparePdfDocument(data, { id: 'lite:' + sourceSha256,
+    expectedSourceSha256: sourceSha256, cacheDir: CACHE_DIRECTORY, maxOutputBytes: 64 * 1024 * 1024,
+    ...(recognize && { ocr: { provider: 'host' } }) }, signal,
+  (done, total) => progress('Recognizing page ' + done + ' of ' + total));
+  const native = await engine.openSource(undefined, { documentId: 'lite', versionId: sourceSha256,
+    fileType: 'pdf', sourceSha256, pdf: { cacheDir: CACHE_DIRECTORY, cacheKey: summary.cacheKey } });
+  if (!native) throw new Error('The PDF reading could not be reopened.');
+  signal?.throwIfAborted();
+  const texts = engine.pdfPageTexts(native);
+  return { native, sourceSha256, summary, pages: texts.map((text, index) => ({ number: index + 1,
+    lines: text.split('\n').map(text => ({ text, source: 'native' })), ocr: false })) };
+}
+
+// Folder matching reads at most the opening two pages, without rendering or recognizing.
+export async function inspectOpening(data, engine) {
+  const opening = await engine.pdfOpening(data);
+  if (opening.pageCount > 2000) throw new Error('PDF exceeds the 2,000-page limit.');
+  return opening;
+}
+
+export async function inspectPdf(data, engine, progress = () => {}, signal, expectedRecord, options = {}) {
+  if (data.byteLength > 100 * 1024 * 1024) throw new Error('PDF exceeds the 100 MiB limit.');
+  progress('Reading PDF');
+  const opening = options.opening ?? await inspectOpening(data, engine);
+  signal?.throwIfAborted();
+  if (expectedRecord && options.verify !== false) verifyIdentity(opening.pages, expectedRecord, caller(engine));
+  const reading = await readPdf(data, engine, { signal, progress, recognize: options.recognize !== false });
+  reading.pages.splice(0, opening.pages.length, ...opening.pages);
+  const pageBindings = engine.pdfPageMap(reading.native, expectedRecord?.aliases ?? []);
+  const ocrPages = Array.from({ length: reading.summary.pageCount }, () => ({ lines: [], transform: [1, 0, 0, 1, 0, 0] }));
+  const recognized = engine.pdfRecognizedText(reading.native) ?? [];
+  if (recognized.length) {
+    const pdf = await openPdf(data);
+    try {
+      for (const page of recognized) {
+        signal?.throwIfAborted();
+        const source = await pdf.getPage(page.number), viewport = source.getViewport({ scale: 1 });
+        reading.pages[page.number - 1] = { ...page, ocr: true, lines: page.lines.map(line => ({
+          text: line.text, source: 'ocr', rect: line.bbox.map((value, index) => clamp(value / (index % 2 ? page.height : page.width))) })) };
+        ocrPages[page.number - 1] = { lines: page.lines.map(({ text, bbox: [x, y, right, bottom] }) => ({
+          text, x, y, width: right - x, height: bottom - y })),
+        transform: cropToPdfTransform(viewport.transform, null, viewport.width, viewport.height) };
+        source.cleanup();
+      }
+    } finally { await pdf.destroy(); }
+  }
+  progress('Locating requested passages');
+  return { ...reading, data: new Uint8Array(data), citations: expectedRecord?.aliases ?? [], ocrPages,
+    pageBindings, pageLabels: pageBindings.map(binding => binding.label) };
+}
+
+export async function attachFindings(document, record, engine) {
+  document.findings = await findTargets(document, record.targets, engine);
+  document.marks = initialMarks(document.findings); document.undo = []; document.redo = [];
   return document;
 }
-export async function exportPdf(document){
-  let data=document.data;
-  if(document.ocrPages.some(p=>p.lines.length))data=await createSearchablePdf({pdfBytes:data,pages:document.ocrPages});
-  const output=await PDFDocument.load(data,{updateMetadata:false});
-  // The source's own code (scripts, launches, form submissions) stays out of the highlighted copy.
-  removeActiveContent(pdfLib,output);
-  const set=decodeAnnotationSet({schemaVersion:ANNOTATION_SCHEMA,sourceSha256:document.sourceSha256,marks:document.marks});
-  writeAuthorityAnnotations(pdfLib,output,set,'authorities-html',{author:null,comments:false});
-  dropUnreachable(pdfLib,output);
-  return output.save({updateFieldAppearances:false});
+
+export async function exportPdf(document) {
+  let data = document.data;
+  if (document.ocrPages.some(page => page.lines.length)) data = await createSearchablePdf({ pdfBytes: data, pages: document.ocrPages });
+  const output = await PDFDocument.load(data, { updateMetadata: false });
+  removeActiveContent(pdfLib, output);
+  const set = decodeAnnotationSet({ schemaVersion: ANNOTATION_SCHEMA, sourceSha256: document.sourceSha256, marks: document.marks });
+  writeAuthorityAnnotations(pdfLib, output, set, 'authorities-html', { author: null, comments: false });
+  dropUnreachable(pdfLib, output);
+  return output.save({ updateFieldAppearances: false });
 }

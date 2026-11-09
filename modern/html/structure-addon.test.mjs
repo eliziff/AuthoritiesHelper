@@ -13,12 +13,12 @@ const engine = await WebAssembly.compile(await readFile(process.env.LEGAL_STRUCT
 function createAddon(recognize) {
   const fs = createFsFromVolume(new Volume());
   fs.mkdirSync('/tmp');
-  return createStructureAddon(() => {
+  return createStructureAddon({ instantiate: () => {
     const wasi = createWasi(fs);
     const instance = new WebAssembly.Instance(engine, wasi.imports);
     wasi.initialize(instance);
     return { instance, close: wasi.close, panic: () => '' };
-  }, undefined, recognize);
+  } }, undefined, recognize);
 }
 
 test('opens and reopens a PDF prepared with the host recognizer without a native OCR provider', async () => {
@@ -47,8 +47,12 @@ test('retains the host recognition when a scan is opened and restored by cache k
     recognized += 1;
     assert.deepEqual(pages, [0]);
     return { source_sha256, pages: [{ page_index: 0, width: 612, height: 792,
-      lines: [{ text: 'The harbour board must give written notice before refusing a permit.',
-        bbox: [72, 72, 500, 90], confidence: 1 }] }] };
+      lines: [{ text: '[1] The harbour board must give written notice before refusing a permit.',
+        bbox: [72, 72, 500, 90], confidence: 1 },
+      { text: '2] The applicant received the notice and answered the evidence at the hearing.',
+        bbox: [72, 102, 500, 120], confidence: 1 },
+      { text: '[3] The appeal is dismissed because the board complied with the governing legislation.',
+        bbox: [72, 132, 500, 150], confidence: 1 }] }] };
   });
   try {
     const pdf = await PDFDocument.create();
@@ -65,6 +69,16 @@ test('retains the host recognition when a scan is opened and restored by cache k
     const recognizedText = addon.pdfRecognizedText(document, [1]);
     assert.match(recognizedText[0].lines[0].text, /written notice before refusing a permit/);
     assert.match(addon.pdfPageTexts(document)[0], /written notice before refusing a permit/);
+    const geometry = await addon.pdfPassageGeometry(document, [{id: 'notice', locatorKind: 'paragraph', locator: '1',
+      exactQuotes: ['written notice before refusing a permit']}]);
+    assert.equal(geometry.targets[0].status, 'found');
+    assert.deepEqual(geometry.targets[0].pages[0].passageRects, [[72, 72, 500, 90]]);
+    assert.match(geometry.targets[0].pages[0].text, /written notice before refusing a permit/);
+    assert.equal(geometry.targets[0].quotes[0].status, 'unavailable', 'line geometry makes no word-level claim');
+    const recovered = await addon.pdfPassageGeometry(document, [{id: 'answer', locatorKind: 'paragraph', locator: '2'}]);
+    assert.equal(recovered.targets[0].status, 'found');
+    assert.deepEqual(recovered.targets[0].pages[0].passageRects, [[72, 102, 500, 120]]);
+    assert.match(recovered.targets[0].pages[0].text, /The applicant received the notice/);
     addon.recycle();
     const reopened = await addon.openSource(undefined, { ...request,
       pdf: { ...request.pdf, cacheKey: summary.cacheKey } });

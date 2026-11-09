@@ -25,7 +25,7 @@ self.onmessage = async ({ data: { id, module, bytes, request, cache } }) => {
     // The engine is here: the runtime's thread, which delivers it, is free for its own work.
     self.postMessage({ started: true });
     engine = module;
-    addon = createStructureAddon(() => {
+    addon = createStructureAddon({ instantiate: () => {
       let stderr = "";
       const wasi = createWasi(fs, { stderr: (text) => { stderr = `${stderr}\n${text}`.slice(-4_000); },
         env: { LEGALPDF_CACHE_MAX_BYTES: String(Number.MAX_SAFE_INTEGER) } });
@@ -34,7 +34,7 @@ self.onmessage = async ({ data: { id, module, bytes, request, cache } }) => {
       memory = instance.exports.memory;
       return { instance, close: wasi.close,
         panic: () => stderr.split(/panicked at [^\n]*\n/u).at(-1).trim().split("\n")[0] ?? "" };
-    });
+    } });
     // The citation grammars one short citation reaches, as this engine seldom reads citations.
     addon.citationEngineCall("extract", { text: "R v Oakes, [1986] 1 SCR 103", offsetUnit: "utf16",
       options: { resolve: false } });

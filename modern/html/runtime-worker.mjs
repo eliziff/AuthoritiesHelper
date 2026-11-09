@@ -8,11 +8,11 @@ import { mounted } from "node:sqlite";
 import { createStructureAddon } from "./structure-addon.mjs";
 import { ApplicationError } from "../../../backend/src/lib/applicationError";
 import { createAuthoritiesOperations } from "../../../backend/src/lib/authoritiesOperations";
-import { authoritySourceServices, resolveAuthoritiesSources } from "../../../backend/src/lib/authoritiesSourceResolution";
+import { authoritySourceServices } from "../../../backend/src/lib/authoritiesSourceResolution";
 import { reachForeignCaseHosts } from "../../../backend/src/lib/legalSources";
 import { structureNative } from "../../../backend/src/lib/structureNative";
 import { keptPdf, pageAnswered } from "./source-pdf-cache.mjs";
-import { parseCacheAnswered, pdfParser } from "./pdf-parse-pool.mjs";
+import { parseCacheAnswered, pdfParser, pageParseCache } from "./pdf-parse-pool.mjs";
 
 // A page built without the US and UK publishers' hosts (undici.mjs) looks for no decision there.
 reachForeignCaseHosts(__UK_CASE_LAW__);
@@ -38,7 +38,7 @@ function recognizePdf(bytes, sourceSha256, pages, signal, completed) {
 }
 process.dlopen = (module, filename) => {
   if (filename !== ENGINE_PATH || !engineModule) throw new Error(`Cannot load ${filename}`);
-  module.exports = createStructureAddon(() => {
+  module.exports = createStructureAddon({ instantiate: () => {
     let stderr = "";
     const wasi = createWasi(fs, { stderr: (text) => { stderr = `${stderr}\n${text}`.slice(-4_000); },
       // The PDF parse cache lives in this tab's memory, not on a disk: keep it small.
@@ -50,12 +50,12 @@ process.dlopen = (module, filename) => {
     // The panic hook writes "thread ... panicked at file:line:\nmessage".
     return { instance, close: wasi.close,
       panic: () => stderr.split(/panicked at [^\n]*\n/u).at(-1).trim().split("\n")[0] ?? "" };
-  }, (bytes) => Buffer.from(bytes.buffer, bytes.byteOffset, bytes.byteLength), recognizePdf, pdfParser);
+  } }, (bytes) => Buffer.from(bytes.buffer, bytes.byteOffset, bytes.byteLength), recognizePdf, pdfParser);
 };
 
 async function loadEngine(asset) {
   engineModule = await WebAssembly.compile(await (await inflateAsset(asset)).arrayBuffer());
-  pdfParser.start(engineModule);
+  pdfParser.start(engineModule, pageParseCache);
   // structureNative() checks that its engine file exists before loading it.
   fs.mkdirSync("/engine", { recursive: true });
   fs.writeFileSync(ENGINE_PATH, "");
@@ -118,9 +118,8 @@ self.onmessage = async ({ data }) => {
       if (__NETWORK__ && data.pdfServiceUrl) process.env.ALR_PDF_SERVICE_URL = data.pdfServiceUrl;
       engineAsset = data.engine;
       // A publisher's original the page kept from an earlier fetch stands in for one it blocked now.
-      const sources = { ...authoritySourceServices, stored: keptPdf };
-      operations = createAuthoritiesOperations((draft, _sources, signal, authorityId, progress, keptOnly) =>
-        resolveAuthoritiesSources(draft, sources, signal, authorityId, progress, keptOnly, __CASE_MISMATCH_MODE__));
+      operations = createAuthoritiesOperations({ services: { ...authoritySourceServices, stored: keptPdf },
+        citedCases: __CASE_MISMATCH_MODE__ });
       // A page built with local stores (runtime-bundle.mjs) gives the runtime the files it reads them from.
       if (__LOCAL_STORES__) operations["mount-store"] = (await import("./local-stores.mjs")).mountStore;
     } catch (error) {

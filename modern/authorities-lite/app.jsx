@@ -3,9 +3,10 @@ import {AlertTriangle,CheckCircle2,Circle,Download,ExternalLink,Eye,FilePlus2,Fi
 import {createEngine,caller} from './engine.mjs';import {assetsReady,bytes} from '../browser-ocr/assets.mjs';
 import {parseInstructions,key,targetLabel,canliiFileCitation,captionStyleOfCause} from './domain.mjs';
 import {canliiPdf,resolveRecord,retrievePdf,download,makeZip,DEFAULT_SERVICE_URL} from './client.mjs';
-import {inspectPdf,inspectOpening,attachFindings,exportPdf} from './pdf.mjs';import {makeViewer} from './viewer.mjs';
+import {inspectPdf,inspectOpening,attachFindings,exportPdf,recognizePdf} from './pdf.mjs';import {makeViewer} from './viewer.mjs';
 import {headerIdentities,headerText,matchFolderPdf} from '../../../shared/folder-pdf-match.mjs';import {folderWatch} from '../../../shared/folder-watch.mjs';import {publisherOpenUrl} from '../../../backend/src/lib/legalSourcePresentation.ts';
 import {PdfPageNavigation} from '../../../frontend/src/app/components/shared/views/PdfPageNavigation.tsx';
+import {pdfParser} from '../html/pdf-parse-pool.mjs';
 
 // Application state lives outside React so long-running work mutates it directly; emit() re-renders.
 // `run` is the one operation under way, what stops it and the record it is on; null when nothing is.
@@ -23,12 +24,15 @@ function begin(){run={controller:new AbortController(),record:null};emit();retur
 let pickPdfs=()=>{},pickFolder=()=>{};
 async function parse(){
  if(!engine||run)return;
- const next=parseInstructions(paste,engine);
- for(const r of next){const existing=records.find(a=>a.id===r.id);if(existing?.document){if(JSON.stringify(existing.targets)===JSON.stringify(r.targets))Object.assign(r,{document:existing.document,filenameMatched:existing.filenameMatched,progress:existing.progress,aliases:existing.aliases,sourceUrl:existing.sourceUrl,sourceMetadata:existing.sourceMetadata});else{if(!confirm(`Changing pinpoints resets highlights for ${r.citation}. Continue?`))return;Object.assign(r,{document:existing.document,filenameMatched:existing.filenameMatched,aliases:existing.aliases,sourceUrl:existing.sourceUrl});attachFindings(r.document,r,engine);}}}
+ begin();
+ try{
+ await engine.ready();const next=parseInstructions(paste,engine);
+ for(const r of next){const existing=records.find(a=>a.id===r.id);if(existing?.document){if(JSON.stringify(existing.targets)===JSON.stringify(r.targets))Object.assign(r,{document:existing.document,filenameMatched:existing.filenameMatched,progress:existing.progress,aliases:existing.aliases,sourceUrl:existing.sourceUrl,sourceMetadata:existing.sourceMetadata});else{if(!confirm(`Changing pinpoints resets highlights for ${r.citation}. Continue?`))return;Object.assign(r,{document:existing.document,filenameMatched:existing.filenameMatched,aliases:existing.aliases,sourceUrl:existing.sourceUrl});await attachFindings(r.document,r,engine);}}}
  records.splice(0,records.length,...next,...records.filter(r=>r.manualOnly&&!next.some(n=>n.id===r.id)));notice(next.length||!paste.trim()?'':'No complete case citations were detected.');
+ }finally{end();}
 }
 async function bind(record,data,signal,options={}){
- const doc=await inspectPdf(data,engine,s=>reading(record,s),signal,record,options);attachFindings(doc,record,engine);record.document=doc;hasPdf(record);
+ const doc=await inspectPdf(data,engine,s=>reading(record,s),signal,record,options);await attachFindings(doc,record,engine);record.document=doc;hasPdf(record);
 }
 // Why a publisher's original did not come, as the page can tell; the row then opens the publisher.
 const REASON={verification_required:'The publisher blocked the automatic download.',origin_denied:"Automatic downloads don't work from this page's address."};
@@ -37,6 +41,7 @@ async function find(){
  // A publisher that blocked the download, or a service that refused this page, is not asked again in this run.
  const stopped=new Map();
  try{
+  await engine.ready();
   for(const r of records.filter(r=>r.enabled&&!r.document)){
    if(signal.aborted)break;
    job.record=r;try{delete r.blocked;
@@ -54,6 +59,7 @@ async function find(){
 async function upload(files,explicit){
  if(run)return;const job=begin(),{signal}=job.controller;notice('');
  try{
+  await engine.ready();
   const keyedRecords=records.map(record=>({record,keys:new Set(record.aliases.map(c=>key(c,engine)).filter(Boolean))}));
   for(const file of Array.from(files)){
    if(signal.aborted)break;if(!/\.pdf$/i.test(file.name)){notice(`${file.name}: select a PDF file.`);continue;}
@@ -69,7 +75,7 @@ async function upload(files,explicit){
       if(matches.length===1)record=matches[0];
       else {const id='upload:'+doc.sourceSha256;record=records.find(r=>r.id===id);
         if(!record){record={id,citation:file.name.replace(/\.pdf$/i,''),name:file.name.replace(/\.pdf$/i,''),aliases:[],targets:[],enabled:true,manualOnly:true};records.push(record);}}
-      if(record.document&&!confirm(`Replace ${record.citation} and its highlights?`))continue;record.filenameMatched=false;attachFindings(doc,record,engine);record.document=doc;hasPdf(record);notice('');
+      if(record.document&&!confirm(`Replace ${record.citation} and its highlights?`))continue;record.filenameMatched=false;await attachFindings(doc,record,engine);record.document=doc;hasPdf(record);notice('');
     }
    }catch(error){notice(`${file.name}: ${error.message}`);if(record)failed(record,error.message);}
   }
@@ -110,6 +116,7 @@ async function fetchFromFolder(){if(run)return;
 async function addFromFolder(files,quiet=false){
  if(run)return;const job=begin(),{signal}=job.controller;let added=0;
  try{
+  await engine.ready();
   const extras=[];
   const known=new Set(records.flatMap(r=>r.aliases.map(c=>key(c,engine))).filter(Boolean));
   if(!onlyListed)for(const file of files){const citation=canliiFileCitation(file.name);if(!citation)continue;const identity=key(citation,engine);if(!identity||known.has(identity))continue;
@@ -120,15 +127,14 @@ async function addFromFolder(files,quiet=false){
    const pending=records.filter(r=>r.enabled&&!r.document);if(!pending.length)break;
    let prepared;
    try{
-    const data=new Uint8Array(await file.arrayBuffer());prepared=await inspectOpening(data);
+    const data=new Uint8Array(await file.arrayBuffer());prepared=await inspectOpening(data,engine);
     const match=await matchFolderPdf(file.name,prepared.pages,pending,call);if(!match)continue;
     const record=match.record;job.record=record;record.filenameMatched=match.method==='filename';
-    const retained=prepared;prepared=null;
-    await bind(record,data,signal,{prepared:retained,recognize:false,verify:false});added++;
+    await bind(record,data,signal,{opening:prepared,recognize:false,verify:false});added++;
     // An authority listed by its citation alone takes the style of cause its PDF's caption prints.
     const name=record.name===record.citation&&captionStyleOfCause(headerText(record.document.pages),record,engine);if(name)record.name=name;
    }catch(error){if(!quiet)notice(`${file.name}: ${error.message}`);}
-   finally{await prepared?.pdf.destroy();job.record=null;}
+   finally{job.record=null;}
   }
   for(const r of extras)if(!r.document)records.splice(records.indexOf(r),1);
   if(added||!quiet)notice(added?`${added} PDF${added===1?'':'s'} added from the folder.`:'No unambiguous matches. You can upload any PDF manually.');
@@ -285,7 +291,9 @@ viewer=makeViewer(document.getElementById('viewer'),emit,({page,count,labels})=>
 window.addEventListener('dragover',e=>e.preventDefault());window.addEventListener('drop',e=>e.preventDefault());
 document.getElementById('viewer-download').onclick=()=>activeRecord&&saveRecord(activeRecord).catch(e=>notice(e.message));
 createRoot(document.getElementById('root')).render(<App/>);
-try{await assetsReady(['structure','caseAliases','pdfWorker']);engine=await createEngine(bytes('structure'));call=caller(engine);notice('');if(paste.trim())parse().catch(e=>notice(e.message));}catch(error){notice(`Runtime failed: ${error.message}`);}
+try{await assetsReady(['structure','pdfWorker']);engine=await createEngine(bytes('structure'),recognizePdf,module=>{
+ pdfParser.start(module,{get:async()=>null,put(){}});return pdfParser;
+});call=caller(engine);notice('');if(paste.trim())parse().catch(e=>notice(e.message));}catch(error){notice(`Runtime failed: ${error.message}`);}
 // A folder kept from an earlier visit is watched again, or asked for on the next click.
 keptFolder().then(async dir=>{if(dir)await folder.restore(dir);}).catch(()=>{});
 window.addEventListener('focus',()=>folder.look());

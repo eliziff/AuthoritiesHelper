@@ -1,26 +1,30 @@
-// The ABI is shared with Legal Pinpointer. Copy the output before the next WASM call.
-import initStructure from './vendor/legal-structure.js';
+// The same native engine and transport as full Authorities; Lite calls only the products it needs.
+import fs from '../html/node/fs.mjs';
+import { createWasi } from '../html/wasi.mjs';
+import { createStructureAddon } from '../html/structure-addon.mjs';
 
-export async function createEngine(bytes) {
-  const e = await initStructure({ module_or_path: bytes });
-  const encoder = new TextEncoder(), decoder = new TextDecoder();
-  return input => {
-    const data = encoder.encode(JSON.stringify(input));
-    if (data.length > 24_000_000) throw new Error('This document exceeds the browser structure limit.');
-    const pointer = e.legal_structure_alloc(data.length);
-    try {
-      new Uint8Array(e.memory.buffer, pointer, data.length).set(data);
-      e.legal_structure_analyze(pointer, data.length);
-      const value = JSON.parse(decoder.decode(new Uint8Array(e.memory.buffer, e.legal_structure_output_pointer(), e.legal_structure_output_length())));
-      if (!value.ok) throw new Error(value.error || 'Structure analysis failed.');
-      if (value.offset_unit !== 'utf16') throw new Error('Unsupported structure offset convention.');
-      return value;
-    } finally { e.legal_structure_dealloc(pointer, data.length); }
-  };
+export async function createEngine(bytes, recognizePdf, createParser) {
+  const module = await WebAssembly.compile(bytes);
+  let current, starting;
+  async function ready() {
+    if (current) return;
+    await (starting ??= (async () => {
+      let stderr = '';
+      const wasi = createWasi(fs, { stderr: text => { stderr = `${stderr}\n${text}`.slice(-4000); },
+        env: { LEGALPDF_CACHE_MAX_BYTES: String(64 * 1024 * 1024) } });
+      const instance = await WebAssembly.instantiate(module, wasi.imports);
+      wasi.initialize(instance);
+      current = { instance, close() { wasi.close(); current = null; },
+        panic: () => stderr.split(/panicked at [^\n]*\n/u).at(-1).trim().split('\n')[0] };
+    })().finally(() => { starting = null; }));
+  }
+  await ready();
+  return Object.assign(createStructureAddon({ instantiate: () => current, prepare: ready },
+    bytes => bytes, recognizePdf, createParser?.(module)), { ready });
 }
 
 export function citationCall(engine, method, request) {
-  return engine({ op: 'citation', method, request }).result;
+  return engine.citationEngineCall(method, request);
 }
 /** The engine as the shared folder matcher calls it. */
 export const caller = engine => (method, request) => citationCall(engine, method, request);

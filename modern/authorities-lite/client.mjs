@@ -1,20 +1,13 @@
 import { citationCall, extractCitations } from './engine.mjs';
 import { key } from './domain.mjs';
 import { acquirePdf, readBounded, LIMITS } from './network.mjs';
-import { textAsset } from '../browser-ocr/assets.mjs';
 import { hasPdfEndMarker } from '../../../shared/pdf-integrity.mjs';
 export { DEFAULT_SERVICE_URL } from '../provider-pdf-service.mjs';
-let aliases;
 export function aliasTarget(citation, engine) {
-  if (!aliases) aliases = new Map(textAsset('caseAliases').split(/\r?\n/).filter(l => l && !l.startsWith('#')).map(l => l.split('\t')));
-  return aliases.get(key(citation, engine));
+  return extractCitations(engine, citation).find(citation => citation.alias)?.alias.citation;
 }
 export function canliiPdf(citation, engine) {
-  const request = target => citationCall(engine, 'canliiAliasTarget', { target, pdf: true });
-  const page = request(citation);
-  if (page) return page;
-  const target = aliasTarget(citation, engine);
-  return target ? request(target) : null;
+  return citationCall(engine, 'canliiAliasTarget', { target: citation, pdf: true });
 }
 export function serviceURL(raw, path = '/health') {
   const url = new URL(raw);

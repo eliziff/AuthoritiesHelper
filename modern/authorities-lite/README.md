@@ -50,8 +50,8 @@ Official pricing and limits: https://developers.cloudflare.com/workers/platform/
 Publisher URL candidates and folder matching import Beaver's owning source directly,
 as do PDF annotations, page binding and navigation. Build from the combined checkout;
 first-party source revisions and copied distribution files need no synchronization.
-From Beaver's root, bootstrap `legal-structure`, `common-law-cite`,
-`legal-browser-ocr` and `legal-pinpointer`, then run in `AuthoritiesHelper/modern`:
+From Beaver's root, bootstrap `legal-pdf-parser`, `legal-structure`, `common-law-cite`
+and `legal-browser-ocr`, then run in `AuthoritiesHelper/modern`:
 
 ```sh
 npm ci
@@ -61,9 +61,9 @@ npm run build:lite
 ```
 
 Prepare downloads only the checksum-verified OCR model/runtime. Compile the engine
-again only after Rust changes; ordinary Lite assembly reuses it. The aliases come
-from the `legal-pinpointer` checkout; `LEGAL_PINPOINTER_ROOT` can name an existing
-owning checkout. `SOURCES.json` records the actual bundled source and asset hashes.
+again only after Rust changes; ordinary Lite assembly reuses it. Citation aliases
+and CanLII targets come directly from the engine's maintained registry; Lite keeps
+no second alias table. `SOURCES.json` records the bundled source and asset hashes.
 The page compresses OCR assets and inflates only those its selected CPU/GPU
 backend needs, using the same asset loader as full Authorities.
 
@@ -75,10 +75,19 @@ Only citations are sent to A2AJ. PDF acquisition sends public publisher URLs to 
 
 ## Scope and verification
 
-The citation/structure core is the actual shared Rust engine. PDF extraction is PDF.js plus a measured-geometry adapter, not complete native legal-pdf-parser parity. OCR delegates to Legal Browser OCR's embedding API, shared browser pipeline and default resolution. Prepare resolves its latest checksum-verified release assets. No LLM is required. The Indra weights retain their modified OpenRAIL terms and use restrictions, embedded in the page and copied to `OCR-NOTICES.json` alongside the build.
+PDF extraction, structure, paragraph geometry and printed pagination use the same Rust engine as full Authorities. PDF.js draws the original and its selection layer. Native extraction of the opening two pages supplies folder matching, including vertical margin stamps. Large WASM instances start asynchronously; the existing PDF worker pool performs full parses with an in-memory cache. OCR delegates to Legal Browser OCR's embedding API, shared browser pipeline and default resolution. Prepare resolves its latest checksum-verified release assets. No LLM is required. The Indra weights retain their modified OpenRAIL terms and use restrictions, embedded in the page and copied to `OCR-NOTICES.json` alongside the build.
 
-Ambiguous paragraphs/items remain visible findings. A reporter-page pinpoint opens its uniquely mapped PDF page when known, but the user still marks the intended passage; unknown or duplicate labels do not become physical page guesses. Lite uses its existing native text and selective OCR evidence for reporter starts and corroborated embedded labels. It abstains on arbitrary printed folios it cannot establish. Poor scans, complex columns, encrypted PDFs or unreadable first-page identities may require a different source or manual adjustment. Per-file limits do not guarantee that an arbitrarily large batch fits device memory.
+Ambiguous paragraphs/items remain visible findings. A reporter-page pinpoint opens its uniquely mapped PDF page when known, but the user still marks the intended passage; unknown or duplicate labels do not become physical page guesses. Poor scans, complex columns, encrypted PDFs or unreadable first-page identities may require a different source or manual adjustment. Recognition can lose paragraph brackets; an uncertain address remains unlocated. Per-file limits do not guarantee that an arbitrarily large batch fits device memory.
 
 Independent PDF annotation editing is not manual Acrobat certification.
 
-The integration is **MIT**-licensed, Copyright (c) 2026 Elias Ziff. The Beaver code it reuses was written by the same author and is included under the same MIT terms. The ready-built package contains the MIT license and `THIRD_PARTY_NOTICES.md`; components/models retain their own notices and licenses. Corresponding source: https://github.com/eliziff/AuthoritiesHelper/tree/main/modern/authorities-lite .
+Local engine checks use `node --import tsx --test authorities-lite/domain.test.mjs`
+after `node html/build-engine.mjs --lite --release`. The browser workflow is
+`node --import tsx test-authorities-lite-browser.mjs HTML PDF SCREENSHOT`;
+its `LITE_TEST_CITATION`, `LITE_TEST_PAGE` and `LITE_TEST_PRINTED` select the source
+reading, and `LITE_TEST_AUTO=1` requires every requested passage to be located.
+These focused checks do not establish complete parser or historical corpus parity.
+
+Components and models retain their licences and notices in `THIRD_PARTY_NOTICES.md`
+and `OCR-NOTICES.json`. Corresponding source:
+https://github.com/eliziff/AuthoritiesHelper/tree/main/modern/authorities-lite .

@@ -5,17 +5,18 @@ import { structureEngineAddon } from "../../../shared/structure-engine.mjs";
 export { SIGNATURES } from "../../../shared/structure-engine.mjs";
 
 /**
- * @param {() => { instance: WebAssembly.Instance, panic: () => string, close?: () => void }} instantiate
- *   a fresh WASI-initialized engine and the panic text it last wrote to stderr
+ * @param {{ instantiate: () => { instance: WebAssembly.Instance, panic: () => string, close?: () => void }, prepare?: () => Promise<void> }} host
+ *   a WASI-initialized engine; a main-thread host prepares large instances asynchronously
  * @param {(bytes: Uint8Array) => Uint8Array} toBuffer wraps result bytes as the host's Buffer
  * @param recognizePdf the host's recognizer of scanned pages
  * @param {{ prepare(bytes, request, signal): Promise<object>, seed(sha256): Promise<void> }} [parser]
  *   prepares PDFs elsewhere, writing the parse cache where this engine reads it
  */
-export function createStructureAddon(instantiate, toBuffer, recognizePdf, parser) {
+export function createStructureAddon({ instantiate, prepare }, toBuffer, recognizePdf, parser) {
   // A Rust panic traps the instance and leaves its memory unusable; the next call starts a new one.
   let engine = null;
   return structureEngineAddon({
+    prepare,
     call(request) {
       const wasm = (engine ??= instantiate()).instance.exports;
       const input = wasm.authorities_alloc(request.length);

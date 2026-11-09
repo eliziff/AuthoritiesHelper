@@ -13,7 +13,7 @@ const MEMORY_LIMIT = 32 * 1024 * 1024;
 // done, and the next parse starts on a fresh one.
 const PARSER_MEMORY_LIMIT = 256 * 1024 * 1024;
 
-let engine, source;
+let engine, source, store;
 const idle = [], queue = [];
 let running = 0;
 
@@ -102,6 +102,14 @@ export function parseCacheAnswered({ id, files }) {
   answers.delete(id);
 }
 
+export const pageParseCache = {
+  get: askPage,
+  put(sha256, files) {
+    self.postMessage({ type: "parse-cache", op: "put", sha256, files },
+      files.map(([, content]) => content.buffer));
+  },
+};
+
 function keep(sha256, files) {
   const paths = kept.get(sha256) ?? new Set();
   kept.delete(sha256); kept.set(sha256, paths);
@@ -127,7 +135,7 @@ export async function seed(sha256) {
     kept.delete(sha256); kept.set(sha256, paths); return;
   }
   if (unstored.has(sha256)) return;
-  const files = await askPage(sha256);
+  const files = await store.get(sha256);
   if (files?.length) keep(sha256, files); else unstored.add(sha256);
 }
 
@@ -161,13 +169,12 @@ async function parse(sha256, bytes, request, requestKey, signal) {
     new TextEncoder().encode(JSON.stringify({ ...answered(sha256), [requestKey]: summary }))]]);
   unstored.delete(sha256);
   const stored = [...kept.get(sha256)].map((path) => [path, new Uint8Array(fs.readFileSync(path))]);
-  self.postMessage({ type: "parse-cache", op: "put", sha256, files: stored },
-    stored.map(([, content]) => content.buffer));
+  store.put(sha256, stored);
   return summary;
 }
 
 export const pdfParser = {
-  start(module) { engine = module; },
+  start(module, cache) { engine = module; store = cache; },
   /** preparePdfDocument, in a parse Worker. */
   async prepare(bytes, request, signal) {
     const sha256 = request.expectedSourceSha256 ?? await digest(bytes);
