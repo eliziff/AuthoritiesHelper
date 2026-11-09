@@ -43,7 +43,7 @@ self.onmessage = async ({ data: { id, module, bytes, request, cache } }) => {
     warming = (async () => {
       try {
         addon.citationEngineCall("warm", JSON.stringify({ part: "layout" }));
-        await addon.derivePdfDocument(warmupPdf(), {});
+        await addon.preparePdfDocument(warmupPdf(), {});
       } catch {}
       volume.reset();
     })();
@@ -59,7 +59,7 @@ self.onmessage = async ({ data: { id, module, bytes, request, cache } }) => {
   }
   try {
     const summary = await addon.preparePdfDocument(bytes, request);
-    const written = files(request.cache_dir).filter((path) => given.get(path) !== fs.statSync(path).size)
+    const written = files(request.cacheDir).filter((path) => given.get(path) !== fs.statSync(path).size)
       .map((path) => [path, new Uint8Array(fs.readFileSync(path))]);
     volume.reset();
     // The engine's memory, which never shrinks, tells the pool when to start this parser afresh.

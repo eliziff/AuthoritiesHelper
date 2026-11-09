@@ -26,12 +26,12 @@ const fixture = process.argv[3] ? path.resolve(process.argv[3]) : "";
 const probeScript = `
   import assert from 'node:assert/strict';
   import {readFileSync} from 'node:fs';
-  import {randomUUID} from 'node:crypto';
+  import {createHash,randomUUID} from 'node:crypto';
   import path from 'node:path';
   const m={exports:{}};process.dlopen(m,process.argv[1]);
   const {structureEngineAddon}=await import(process.argv[2]);
   const engine=structureEngineAddon(m.exports);
-  assert(engine.citationLookupKey('2032 ABKB 731'));
+  assert(engine.citationLookupKeys(['2032 ABKB 731'])[0]);
   assert(engine.nativeBuildFeatures().includes('legalpdf'));
   if(process.argv[4]) {
     const document=await engine.derivePdfDocument(readFileSync(path.join(process.argv[4],'synthetic-scan.pdf')),{
@@ -39,7 +39,7 @@ const probeScript = `
       ocr:{provider:'indra',settings:{
         model_pack:path.join(process.argv[3],'runtime/indra'),
         runtime:path.join(process.argv[3],'runtime/onnx/onnxruntime.dll'),
-        backend:'cpu',workers:1,threads:1,layout_workers:1,batch_size:16,width_bucket:24}}});
+        backend:'cpu',workers:1,threads:1,layout_workers:1,batch_size:16,width_bucket:24}}}});
     const summary=engine.pdfDocumentSummary(document);
     assert.equal(summary.pageCount,1);assert.equal(summary.pagesNeedingOcr.length,0);
     const normalized=value=>value.normalize('NFKC').replace(/\\s+/gu,' ').trim();

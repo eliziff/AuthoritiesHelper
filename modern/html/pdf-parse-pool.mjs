@@ -170,7 +170,7 @@ export const pdfParser = {
   start(module) { engine = module; },
   /** preparePdfDocument, in a parse Worker. */
   async prepare(bytes, request, signal) {
-    const sha256 = request.expected_source_sha256 ?? await digest(bytes);
+    const sha256 = request.expectedSourceSha256 ?? await digest(bytes);
     const { id: _id, ...parsed } = request;
     const requestKey = await digest(new TextEncoder().encode(JSON.stringify(parsed)));
     if (kept.has(sha256)) {
