@@ -1,6 +1,6 @@
 // Authority Linker from file://: a body citation with a paragraph range and a statute's sections, and footnotes with an
 // ibid. Checks the copy keeps its text, emphasis and existing link, links body citations only when asked, each citation at
-// its first paragraph or section pinpoint and no quotation, fits a phone screen and makes no network request.
+// its paragraph/section numbers or its whole pinpoint and no quotation, fits a phone screen and makes no network request.
 //   node test-authority-linker-browser.mjs "out/Authority Linker.html" [out-dir]
 import assert from "node:assert/strict";
 import path from "node:path";
@@ -44,10 +44,11 @@ const page = await (await browser.newContext({ acceptDownloads: true, viewport: 
 const errors = [], requests = [];
 page.on("pageerror", (error) => errors.push(error.message));
 page.on("request", (request) => { if (/^https?:/u.test(request.url())) requests.push(request.url()); });
-const link = async (file, where = "Footnotes") => {
+const link = async (file, where = "Footnotes", pinpoints = "Numbers") => {
   if (await page.getByRole("button", { name: "Remove file" }).count()) await page.getByRole("button", { name: "Remove file" }).click();
   await page.getByLabel("Word document").setInputFiles(file);
   await page.getByLabel(where, { exact: true }).check();
+  await page.getByLabel(pinpoints, { exact: true }).check();
   await page.getByRole("button", { name: "Add hyperlinks", exact: true }).click();
   const anchor = page.getByRole("link", { name: "Download linked copy" });
   await anchor.waitFor({ timeout: 120000 });
@@ -70,9 +71,16 @@ try {
   assert.match(links, /https:\/\/example\.org\/original/u);
   assert.ok(links.includes("https://www.canlii.org/en/ca/scc/doc/2018/2018scc31/2018scc31.html\""), "the decision's page");
   assert.ok(links.includes("2018scc31.html#par41"), "its first pinpoint");
-  assert.ok(/rsc-1985-c-c-46\/latest\/rsc-1985-c-c-46\.html#sec8"/u.test(links), "the statute's first section");
+  assert.ok(links.includes("2018scc31.html#par43"), "Numbers links the paragraph range's end");
+  assert.ok(links.includes('rsc-1985-c-c-46.html#sec8subsec2"'), "the statute's subsection");
+  assert.ok(links.includes('rsc-1985-c-c-46.html#sec9"'), "Numbers links the second section");
   assert.ok(!links.includes(":~:text="));
   await page.screenshot({ path: path.join(out, "linked.png") });
+  const whole = await link(bodyFile, "Footnotes and body", "Whole pinpoint");
+  const wholeLinks = whole["word/_rels/document.xml.rels"];
+  assert.ok(wholeLinks.includes("2018scc31.html#par41"));
+  assert.ok(wholeLinks.includes('rsc-1985-c-c-46.html#sec8subsec2"'));
+  assert.ok(!wholeLinks.includes("#par43") && !wholeLinks.includes("#sec9"), "Whole pinpoint links each pinpoint at its start");
   const notes = await link(notesFile);
   const noteLinks = notes["word/_rels/footnotes.xml.rels"];
   console.log("note links:", [...noteLinks.matchAll(/Target="([^"]+)"/g)].map((m) => m[1]).join("  "));
@@ -82,5 +90,5 @@ try {
   await page.screenshot({ path: path.join(out, "phone.png"), fullPage: true });
   assert.equal(await page.evaluate(() => document.documentElement.scrollWidth > innerWidth), false);
   assert.deepEqual(requests, []); assert.deepEqual(errors, []);
-  console.log("PASS: footnotes or footnotes and body, first pinpoints, a statute section, footnotes and ibid, no quotation fragments, the copy's text, emphasis and links, a phone screen and no network request.");
+  console.log("PASS: footnotes or footnotes and body, numbers or whole pinpoints, a statute subsection, footnotes and ibid, no quotation fragments, the copy's text, emphasis and links, a phone screen and no network request.");
 } finally { await browser.close(); }
