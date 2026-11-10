@@ -83,8 +83,8 @@ async function upload(files,explicit){
  }finally{activeRecord=null;end();}
 }
 async function openRecord(record,mark,page){if(!record.document)return;activeRecord=record;await viewer.open(record,mark,page);}
-async function saveRecord(record){notice(`Preparing ${record.citation}`);const data=await exportPdf(record.document);download(data,filename(record));notice('');}
-async function downloadAll(){begin();try{const files=[];for(const r of records.filter(r=>r.enabled&&r.document)){notice(`Preparing ${r.citation}`);files.push({name:filename(r),data:await exportPdf(r.document)});}download(makeZip(files),'Highlighted-authorities.zip');notice('');}catch(error){notice(error.message);}finally{end();}}
+async function saveRecord(record){notice(`Preparing ${record.citation}`);const data=await exportPdf(record.document,engine);download(data,filename(record));notice('');}
+async function downloadAll(){begin();try{const files=[];for(const r of records.filter(r=>r.enabled&&r.document)){notice(`Preparing ${r.citation}`);files.push({name:filename(r),data:await exportPdf(r.document,engine)});}download(makeZip(files),'Highlighted-authorities.zip');notice('');}catch(error){notice(error.message);}finally{end();}}
 
 // Auto-fetch from folder: the user chooses the folder Chrome saves into once (showDirectoryPicker in Chrome/Edge). It is
 // kept for the next visit, and while the tab is open each PDF saved there is matched as it lands, without OCR, and

@@ -1,6 +1,4 @@
 import { getDocument, GlobalWorkerOptions } from 'pdfjs-dist/build/pdf.mjs';
-import { PDFDocument } from 'pdf-lib';
-import * as pdfLib from 'pdf-lib';
 import { createSearchablePdf } from '../../../legal-browser-ocr/pdf-export.js';
 import { OCR_DPI } from '../../../legal-browser-ocr/ocr-tiers.js';
 import { cropToPdfTransform } from '../../../legal-browser-ocr/text-layer.js';
@@ -9,10 +7,8 @@ import { assetURL } from '../browser-ocr/assets.mjs';
 import { findTargets, initialMarks } from './domain.mjs';
 import { caller } from './engine.mjs';
 import { verifyIdentity } from '../../../shared/folder-pdf-match.mjs';
-import { ANNOTATION_SCHEMA, decodeAnnotationSet } from '../../../shared/pdf-annotations.mjs';
-import { writeAuthorityAnnotations } from '../../../shared/pdf-annotation-writer.mjs';
-import { removeActiveContent } from '../../../shared/runtime/pdfAssembly.mjs';
-import { dropUnreachable } from '../../../shared/runtime/authoritiesBook.mjs';
+import { ANNOTATION_SCHEMA } from '../../../shared/pdf-annotations.mjs';
+import { annotatePdf } from '../../../shared/pdf-annotation-writer.mjs';
 
 export async function hash(bytes) { return Array.from(new Uint8Array(await crypto.subtle.digest('SHA-256', bytes)), b => b.toString(16).padStart(2, '0')).join(''); }
 const clamp = value => Math.max(0, Math.min(1, value));
@@ -111,13 +107,11 @@ export async function attachFindings(document, record, engine) {
   return document;
 }
 
-export async function exportPdf(document) {
-  let data = document.data;
-  if (document.ocrPages.some(page => page.lines.length)) data = await createSearchablePdf({ pdfBytes: data, pages: document.ocrPages });
-  const output = await PDFDocument.load(data, { updateMetadata: false });
-  removeActiveContent(pdfLib, output);
-  const set = decodeAnnotationSet({ schemaVersion: ANNOTATION_SCHEMA, sourceSha256: document.sourceSha256, marks: document.marks });
-  writeAuthorityAnnotations(pdfLib, output, set, 'authorities-html', { author: null, comments: false });
-  dropUnreachable(pdfLib, output);
-  return output.save({ updateFieldAppearances: false });
+// A recognized scan first gets its searchable text layer; the engine then appends the annotations and disarms active
+// content (shared/pdf-annotation-writer.mjs, as full Authorities writes them).
+export async function exportPdf(document, engine) {
+  const recognized = document.ocrPages.some(page => page.lines.length);
+  const data = recognized ? await createSearchablePdf({ pdfBytes: document.data, pages: document.ocrPages }) : document.data;
+  return annotatePdf(engine, data, { schemaVersion: ANNOTATION_SCHEMA, sourceSha256: document.sourceSha256, marks: document.marks },
+    'authorities-html', { disarm: true });
 }
