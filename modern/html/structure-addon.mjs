@@ -2,8 +2,6 @@
 // WebAssembly (native/legal-structure-node, wasm32-wasip1), called through the same dispatch.
 import { structureEngineAddon } from "../../../shared/structure-engine.mjs";
 
-export { SIGNATURES } from "../../../shared/structure-engine.mjs";
-
 /**
  * @param {{ instantiate: () => { instance: WebAssembly.Instance, panic: () => string, close?: () => void }, prepare?: () => Promise<void> }} host
  *   a WASI-initialized engine; a main-thread host prepares large instances asynchronously
@@ -18,6 +16,14 @@ export function createStructureAddon({ instantiate, prepare }, toBuffer, recogni
   return structureEngineAddon({
     prepare,
     call(request) {
+      const t0 = performance.now(), fresh = !engine;
+      try { return this.call0(request); } finally {
+        const n = new DataView(request.buffer, request.byteOffset).getUint32(0, true);
+        const head = new TextDecoder().decode(request.subarray(4, 4 + Math.min(n, 80)));
+        console.log(`[probe] ${self.name || "rt"} engine ${head.match(/"op":"(\w+)"|"(\w+)"/)?.slice(1).find(Boolean)} ${(performance.now() - t0).toFixed(0)}ms${fresh ? " (instantiated)" : ""} @${performance.now().toFixed(0)}`);
+      }
+    },
+    call0(request) {
       const wasm = (engine ??= instantiate()).instance.exports;
       const input = wasm.authorities_alloc(request.length);
       new Uint8Array(wasm.memory.buffer, input, request.length).set(request);
@@ -35,5 +41,7 @@ export function createStructureAddon({ instantiate, prepare }, toBuffer, recogni
       dropped?.close?.();
       return dropped?.panic() ?? "";
     },
-  }, { toBuffer, recognizePdf, parser });
+  }, { toBuffer, recognizePdf: recognizePdf && (async (...a) => { const r = await recognizePdf(...a); console.log(`[probe] recognize pages=${JSON.stringify(a[2])} result=${JSON.stringify(r)?.slice(0, 200)}`); return r; }), parser: parser && {
+    async prepare(...a) { const t0 = performance.now(); try { return await parser.prepare(...a); } finally { console.log(`[probe] pool prepare ${(performance.now() - t0).toFixed(0)}ms ocr=${!!a[1].ocr} supplied=${!!a[1].suppliedOcr} @${performance.now().toFixed(0)}`); } },
+    async seed(...a) { const t0 = performance.now(); try { return await parser.seed(...a); } finally { console.log(`[probe] pool seed ${(performance.now() - t0).toFixed(0)}ms @${performance.now().toFixed(0)}`); } } } });
 }
