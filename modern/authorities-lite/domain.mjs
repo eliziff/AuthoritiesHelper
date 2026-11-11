@@ -40,8 +40,7 @@ export function parseInstructions(text, engine) {
   return [...records.values()];
 }
 export async function findTargets(document, targets, engine) {
-  const requests = [], findings = Array(targets.length), items = new Map();
-  let outline, text;
+  const requests = [], findings = Array(targets.length);
   for (const [index, target] of targets.entries()) {
     if (target.kind === 'page') {
       const pages = engine.pdfPrintedPages(document.native, document.citations, [String(target.value)])[0];
@@ -50,46 +49,20 @@ export async function findTargets(document, targets, engine) {
         : { target, status: 'unlocated', message: 'Printed page could not be mapped; use the PDF page controls to add a mark.' };
       continue;
     }
-    const request = { id: String(index), locatorKind: 'paragraph', locator: String(target.value) };
-    if (target.item) {
-      const paragraphs = engine.readDocumentRange(document.native, 'paragraph', String(target.value), String(target.value), 0)?.selected ?? [];
-      outline ??= engine.documentOutline(document.native);
-      // Both outline and passage ranges address the query text. Raw node extents address the source text.
-      const below = index => {
-        let end = index + 1;
-        while (end < outline.length && outline[end].level > outline[index].level) end++;
-        return outline.slice(index + 1, end);
-      };
-      const candidates = paragraphs.flatMap(paragraph => {
-        const index = outline.findIndex(entry => entry.kind === 'paragraph'
-          && paragraph.ranges.some(range => range.start <= entry.start && entry.start < range.end));
-        return index < 0 ? [] : below(index).filter(entry => entry.kind === 'list_item');
-      });
-      const matching = candidates.filter(entry => entry.label?.replace(/^\(|[.)]$/g, '') === target.item);
-      if (matching.length !== 1) {
-        findings[index] = { target, status: 'unlocated', message: 'Paragraph found; item ' + target.item + ' needs review.' };
-        continue;
-      }
-      const start = matching[0].start;
-      const end = Math.max(matching[0].end, ...below(outline.indexOf(matching[0])).map(entry => entry.end));
-      text ??= engine.documentText(document.native);
-      const excerpt = text.slice(start, end).trim();
-      items.set(index, excerpt);
-      request.exactQuotes = [excerpt];
-    }
+    // An item of the paragraph is placed by the engine among the paragraph's list items.
+    const request = { id: String(index), locatorKind: 'paragraph', locator: String(target.value), ...(target.item && { item: target.item }) };
     requests.push(request);
   }
   if (requests.length) {
     const result = await engine.pdfPassageGeometry(document.native, requests);
     for (const placed of result.targets) {
-      const index = Number(placed.id), target = targets[index], quote = placed.quotes[0];
-      const selected = target.item ? quote?.fragments ?? (quote?.pageNumber ? [{ pageNumber: quote.pageNumber, rects: quote.rects }] : [])
-        : placed.pages.map(page => ({ pageNumber: page.pageNumber, rects: page.passageRects }));
-      const fragments = selected.filter(fragment => fragment.rects.length);
-      const found = placed.status === 'found' && (!target.item || quote?.status === 'found') && fragments.length;
-      findings[index] = found ? { target, status: 'found', fragments,
-        excerpt: (items.get(index) ?? placed.pages.map(page => page.text).join('\n')).slice(0, 2000) }
-        : { target, status: 'unlocated', message: 'Paragraph address or page geometry was not confidently located.' };
+      const index = Number(placed.id), target = targets[index];
+      const fragments = placed.pages.map(page => ({ pageNumber: page.pageNumber, rects: page.passageRects }))
+        .filter(fragment => fragment.rects.length);
+      findings[index] = placed.status === 'found' && fragments.length ? { target, status: 'found', fragments,
+        excerpt: placed.pages.map(page => page.text).join('\n').slice(0, 2000) }
+        : { target, status: 'unlocated', message: target.item ? 'Item ' + target.item + ' of paragraph ' + target.value + ' was not confidently located.'
+          : 'Paragraph address or page geometry was not confidently located.' };
     }
   }
   return findings;

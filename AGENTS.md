@@ -11,4 +11,5 @@
 - Use relative paths or runtime input configuration and GitHub noreply attribution.
   Keep private inputs, auth and raw receipts in ignored local storage. Preserve
   third-party licenses and public-source attribution.
+- Agents are not allowed to write license files unless explicitly requested to do so; and even then it should only be for true third party software, not cross-attribution of the maintainer's own repositories.
 - Rust builders should remap source paths with `--remap-path-prefix`.

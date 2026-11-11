@@ -11,7 +11,7 @@
 // (`local`). Bundle with runtime-plugin.mjs.
 import { AsyncLocalStorage } from "node:async_hooks";
 import { ApplicationError } from "../../../backend/src/lib/applicationError";
-import { authoritySourceServices, resolveAuthoritiesSources } from "../../../backend/src/lib/authoritiesSourceResolution";
+import { authoritySourceServices } from "../../../backend/src/lib/authoritiesSourceResolution";
 import { reachForeignCaseHosts } from "../../../backend/src/lib/legalSources";
 import { decodeFrame, encodeFrame } from "../html/runtime-frames.mjs";
 import { keptPdf, pageAnswered, usePage } from "../html/source-pdf-cache.mjs";
@@ -66,9 +66,7 @@ export function createNativeRuntime({ createOperations, mountStore, caseMismatch
   function load() {
     if (operations) return operations;
     // A publisher's original the page kept from an earlier fetch stands in for one it blocked now.
-    const sources = { ...authoritySourceServices, stored: keptPdf };
-    operations = createOperations((draft, _sources, signal, authorityId, progress, keptOnly) =>
-      resolveAuthoritiesSources(draft, sources, signal, authorityId, progress, keptOnly, caseMismatch));
+    operations = createOperations({ services: { ...authoritySourceServices, stored: keptPdf }, citedCases: caseMismatch });
     if (mountStore) operations["mount-store"] = mountStore;
     return operations;
   }
