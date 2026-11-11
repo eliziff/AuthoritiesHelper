@@ -8,11 +8,12 @@ export const key = (text, engine) => citationCall(engine, 'keyForText', { text: 
 export const captionStyleOfCause = (text, record, engine) => citationCall(engine, 'captionStyleOfCause',
   { text: String(text), keys: [...new Set(record.aliases.map(alias => key(alias, engine)).filter(Boolean))] });
 export const targetLabel =t => `${t.kind === 'page' ? 'Page' : 'Para'} ${t.value}${t.item ? ` · item ${t.item}` : ''}`;
-export function expandLocator({ first, last }) {
+/** The paragraphs or pages a pinpoint names, a range written out by the engine (expandLabels). */
+export function expandLocator({ kind, first, last }, engine) {
   if (last && /^\d+$/.test(first) && /^\d+$/.test(last)) {
-    const a = +first, b = +last;
-    if (a > b || b - a > 500) throw new Error('Pinpoint range is reversed or too large.');
-    return Array.from({ length: b - a + 1 }, (_, i) => String(a + i));
+    const numbers = engine.expandLabels([`${first}-${last}`], kind, 500)[0];
+    if (!numbers) throw new Error('Pinpoint range is reversed or too large.');
+    return numbers;
   }
   return !last && /^\d+[a-z]?$/i.test(first) ? [first] : [];
 }
@@ -28,7 +29,7 @@ export function parseInstructions(text, engine) {
     const tail = text.slice(hit.end, Math.min(occurrences[i+1]?.fullSpan.start ?? text.length, text.indexOf('\n', hit.end) === -1 ? text.length : text.indexOf('\n', hit.end)));
     const pinpoints = occurrence.pinpoints || [];
     const nested = /\bitem\s+(\d+[a-z]?)\b/i.exec(tail)?.[1];
-    const targets = pinpoints.filter(p => ['paragraph', 'page'].includes(p.kind)).flatMap(p => expandLocator(p).map(value => ({ kind: p.kind, value })));
+    const targets = pinpoints.filter(p => ['paragraph', 'page'].includes(p.kind)).flatMap(p => expandLocator(p, engine).map(value => ({ kind: p.kind, value })));
     if (nested && targets.length === 1) targets[0].item = nested;
     const previous = records.get(id);
     const record = previous || { id, citation: hit.text.trim(), name, aliases: [hit.text.trim()], targets: [], enabled: Boolean(occurrence.key),
