@@ -85,11 +85,7 @@ export async function findTargets(document, targets, engine) {
       const index = Number(placed.id), target = targets[index], quote = placed.quotes[0];
       const selected = target.item ? quote?.fragments ?? (quote?.pageNumber ? [{ pageNumber: quote.pageNumber, rects: quote.rects }] : [])
         : placed.pages.map(page => ({ pageNumber: page.pageNumber, rects: page.passageRects }));
-      const fragments = selected.map(fragment => {
-        const page = placed.pages.find(page => page.pageNumber === fragment.pageNumber);
-        return { pageNumber: fragment.pageNumber, rects: fragment.rects.map(rect => rect.map((value, coordinate) =>
-          Math.max(0, Math.min(1, value / (coordinate % 2 ? page.height : page.width))))) };
-      }).filter(fragment => fragment.rects.length);
+      const fragments = selected.filter(fragment => fragment.rects.length);
       const found = placed.status === 'found' && (!target.item || quote?.status === 'found') && fragments.length;
       findings[index] = found ? { target, status: 'found', fragments,
         excerpt: (items.get(index) ?? placed.pages.map(page => page.text).join('\n')).slice(0, 2000) }
