@@ -50,13 +50,12 @@ export async function recognizePdf(data, sourceSha256, pages, signal, completed 
 async function readPdf(data, engine, { recognize = false, signal, progress = () => {} } = {}) {
   signal?.throwIfAborted();
   const sourceSha256 = await hash(data);
-  const summary = await engine.preparePdfDocument(data, { id: 'lite:' + sourceSha256,
-    expectedSourceSha256: sourceSha256, cacheDir: CACHE_DIRECTORY, maxOutputBytes: 64 * 1024 * 1024,
-    ...(recognize && { ocr: { provider: 'host' } }) }, signal,
-  (done, total) => progress('Recognizing page ' + done + ' of ' + total));
-  const native = await engine.openSource(undefined, { documentId: 'lite', versionId: sourceSha256,
-    fileType: 'pdf', sourceSha256, pdf: { cacheDir: CACHE_DIRECTORY, cacheKey: summary.cacheKey } });
-  if (!native) throw new Error('The PDF reading could not be reopened.');
+  // The one way a PDF is opened: read, its scanned pages recognized by the host where asked, and kept by its reading.
+  const native = await engine.openSource(data, { documentId: 'lite', versionId: sourceSha256, fileType: 'pdf', sourceSha256,
+    pdf: { cacheDir: CACHE_DIRECTORY, maxOutputBytes: 64 * 1024 * 1024, ...(recognize && { ocr: { provider: 'host' } }) } },
+  signal, (done, total) => progress('Recognizing page ' + done + ' of ' + total));
+  if (!native) throw new Error('The PDF could not be read.');
+  const summary = engine.pdfDocumentSummary(native);
   signal?.throwIfAborted();
   const texts = engine.pdfPageTexts(native);
   return { native, sourceSha256, summary, pages: texts.map((text, index) => ({ number: index + 1,
