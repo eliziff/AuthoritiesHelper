@@ -9,8 +9,8 @@ export { SIGNATURES } from "../../../shared/structure-engine.mjs";
  *   a WASI-initialized engine; a main-thread host prepares large instances asynchronously
  * @param {(bytes: Uint8Array) => Uint8Array} toBuffer wraps result bytes as the host's Buffer
  * @param recognizePdf the host's recognizer of scanned pages
- * @param {{ prepare(bytes, request, signal): Promise<object>, seed(sha256): Promise<void> }} [parser]
- *   prepares PDFs elsewhere, writing the parse cache where this engine reads it
+ * @param {{ prepare(bytes, request): Promise<object>, seed(sha256): Promise<void> }} [parser]
+ *   prepares PDFs the engine has no cache of elsewhere, writing the parse cache where this engine reads it
  */
 export function createStructureAddon({ instantiate, prepare }, toBuffer, recognizePdf, parser) {
   // A Rust panic traps the instance and leaves its memory unusable; the next call starts a new one.
