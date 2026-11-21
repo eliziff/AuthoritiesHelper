@@ -1,4 +1,4 @@
-import fs from 'node:fs';import path from 'node:path';import {build} from 'esbuild';import crypto from 'node:crypto';import {execFileSync} from 'node:child_process';import {withContentSecurityPolicy} from '../html/content-policy.mjs';import {DEFAULT_SERVICE_URL} from '../provider-pdf-service.mjs';
+import fs from 'node:fs';import path from 'node:path';import {build} from 'esbuild';import crypto from 'node:crypto';import {execFileSync} from 'node:child_process';import {withContentSecurityPolicy} from '../html/content-policy.mjs';import {payloadBlocks} from '../html/payload-blocks.mjs';import {DEFAULT_SERVICE_URL} from '../provider-pdf-service.mjs';
 import { browserOcrAssets } from '../browser-ocr/package.mjs';
 import { gzipSync } from 'node:zlib';
 import { browserRuntime } from '../html/runtime-bundle.mjs';
@@ -8,7 +8,7 @@ fs.mkdirSync(out,{recursive:true});fs.mkdirSync(path.join(folder,'vendor'),{recu
 const beaver=path.resolve(root,'../..');
 const built=profile=>path.join(beaver,`native/legal-structure-node/target/wasm32-wasip1/${profile}/legal_structure_node-lite.wasm`);
 const stamp=file=>fs.statSync(file,{throwIfNoEntry:false})?.mtimeMs||0;
-const engine=stamp(built('release'))>=stamp(built('debug'))?built('release'):built('debug');
+const engine=stamp(built('release'))>=stamp(built('iterate'))?built('release'):built('iterate');
 if(!fs.existsSync(engine))throw new Error('Browser engine missing. Run node html/build-engine.mjs --lite from modern first.');
 const read=p=>fs.readFileSync(path.join(root,p),'utf8');
 const ocr=await browserOcrAssets(),assets={gzip:[]};
@@ -27,7 +27,9 @@ const parser=await build({...browserOptions,entryPoints:[path.join(root,'html/pa
 const app=await build({...browserOptions,entryPoints:[path.join(folder,'app.jsx')],format:'esm',jsx:'automatic',
 define:{...browserOptions.define,__PARSE_WORKER__:JSON.stringify(parser.outputFiles[0].text)}});
 const inline=app.outputFiles[0].text.replaceAll('</script','<\\/script');
-const bundle=`<script>globalThis.AUTHORITIES_ASSETS=${JSON.stringify(assets)}</script><script type="module">${inline}</script>`;
+// The assets are data, never script (html/payload-blocks.mjs): the page names them, the app reads each when first used.
+const payload=payloadBlocks(assets);
+const bundle=`<script>globalThis.AUTHORITIES_ASSETS=${payload.shape}</script><script type="module">${inline}</script>${payload.html}`;
 // The page reaches A2AJ and the publisher PDF service alone (client.mjs).
 const html=withContentSecurityPolicy(read('authorities-lite/index.html').replace('<!--STYLES-->',()=>styles).replace('<!--BUNDLE-->',()=>bundle),['https://api.a2aj.ca',new URL(DEFAULT_SERVICE_URL).origin]);
 fs.writeFileSync(path.join(out,'Authorities-lite.html'),html);

@@ -9,18 +9,16 @@ const PARSERS = Math.max(1, Math.min(2, Math.floor((globalThis.navigator?.hardwa
 const IDLE_MS = 30_000;
 // Kept in this runtime's memory; the page's store keeps more, and a parse refills from it.
 const MEMORY_LIMIT = 32 * 1024 * 1024;
-// A parser whose engine has grown past this (its memory never shrinks) is closed once its parse is
-// done, and the next parse starts on a fresh one.
-const PARSER_MEMORY_LIMIT = 256 * 1024 * 1024;
 
 let engine, source, store;
 const idle = [], queue = [];
 let running = 0;
 
-function spawn() {
+// `warm`: a text the worker's engine reads as it starts, so its first parse finds the citation grammars built.
+function spawn(warm) {
   source ??= URL.createObjectURL(new Blob([__PARSE_WORKER__], { type: "text/javascript" }));
   const worker = new Worker(source, { name: "authorities-pdf-parse" });
-  worker.postMessage({ module: engine });
+  worker.postMessage({ module: engine, warm });
   return worker;
 }
 
@@ -67,7 +65,6 @@ function drain() {
     };
     worker.healthy = true;
     worker.onmessage = ({ data }) => data.started || finish(() => {
-      if (data.memory > PARSER_MEMORY_LIMIT) worker.healthy = false;
       data.error ? entry.reject(new Error(data.error)) : entry.resolve(data);
     });
     worker.onerror = (event) => {
@@ -77,7 +74,7 @@ function drain() {
     // What earlier parses of this source left, as copies: the filesystem keeps its own buffers.
     const cache = [...kept.get(job.sha256) ?? []].filter((path) => fs.existsSync(path))
       .map((path) => [path, new Uint8Array(fs.readFileSync(path))]);
-    worker.postMessage({ id: 1, bytes: job.bytes, request: job.request, cache },
+    worker.postMessage({ id: 1, op: job.op, bytes: job.bytes, request: job.request, cache },
       [job.bytes.buffer, ...cache.map(([, content]) => content.buffer)]);
   }
 }
@@ -139,18 +136,31 @@ export async function seed(sha256) {
   if (files?.length) keep(sha256, files); else unstored.add(sha256);
 }
 
+/** A parse Worker's job on a source (`op`), the cache files it writes kept here and in the page's store. */
+async function parsed(op, bytes, request) {
+  const sha256 = request.expectedSourceSha256;
+  const { summary, files } = await run({ op, sha256, bytes: new Uint8Array(bytes), request });
+  keep(sha256, files);
+  unstored.delete(sha256);
+  store.put(sha256, [...kept.get(sha256)].map((path) => [path, new Uint8Array(fs.readFileSync(path))]));
+  return summary;
+}
+
 export const pdfParser = {
   start(module, cache) { engine = module; store = cache; },
+  /** A parser started, its engine reading `text`, while the page waits for its first PDF; kept, unlike an idle one,
+   *  until that parse. */
+  warm(text) { if (!idle.length && !running) idle.push({ worker: spawn(text) }); },
   /** preparePdfDocument, in a parse Worker: the engine asks only for a reading it has no cache of (its cache key
    *  computed, its request named by `expectedSourceSha256`), and only once at a time. The cache files it writes are
    *  kept here and in the page's store. */
   async prepare(bytes, request) {
-    const sha256 = request.expectedSourceSha256;
-    const { summary, files } = await run({ sha256, bytes: new Uint8Array(bytes), request });
-    keep(sha256, files);
-    unstored.delete(sha256);
-    store.put(sha256, [...kept.get(sha256)].map((path) => [path, new Uint8Array(fs.readFileSync(path))]));
-    return summary;
+    return parsed("prepare", bytes, request);
+  },
+  /** pdfPagesNeedingOcr, in a parse Worker: the extraction it reads is kept with the source's parse cache, so the
+   *  parse after the recognition reads it back instead of extracting the PDF a second time. */
+  async pagesNeedingOcr(bytes, request) {
+    return parsed("pagesNeedingOcr", bytes, request);
   },
   seed,
 };

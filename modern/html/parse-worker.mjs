@@ -7,7 +7,7 @@ import { createStructureAddon } from "./structure-addon.mjs";
 import { createWasi } from "./wasi.mjs";
 
 const volume = new Volume(), fs = createFsFromVolume(volume);
-let engine, addon, memory;
+let engine, addon;
 
 function files(directory) {
   if (!fs.existsSync(directory)) return [];
@@ -17,7 +17,7 @@ function files(directory) {
   });
 }
 
-self.onmessage = async ({ data: { id, module, bytes, request, cache } }) => {
+self.onmessage = async ({ data: { id, module, warm, op, bytes, request, cache } }) => {
   if (module) {
     // The engine is here: the runtime's thread, which delivers it, is free for its own work.
     self.postMessage({ started: true });
@@ -28,10 +28,11 @@ self.onmessage = async ({ data: { id, module, bytes, request, cache } }) => {
         env: { LEGALPDF_CACHE_MAX_BYTES: String(Number.MAX_SAFE_INTEGER) } });
       const instance = new WebAssembly.Instance(engine, wasi.imports);
       wasi.initialize(instance);
-      memory = instance.exports.memory;
       return { instance, close: wasi.close,
         panic: () => stderr.split(/panicked at [^\n]*\n/u).at(-1).trim().split("\n")[0] ?? "" };
     } });
+    // Started ahead of its first PDF: the engine instantiated and its citation grammars built now, not in that parse.
+    if (warm) try { addon.citationExtract(warm, { resolve: true }); } catch { /* the parse builds what it needs */ }
     return;
   }
   volume.reset();
@@ -42,13 +43,14 @@ self.onmessage = async ({ data: { id, module, bytes, request, cache } }) => {
     fs.writeFileSync(path, content);
   }
   try {
-    const summary = await addon.preparePdfDocument(bytes, request);
+    // Its pages needing recognition are the extraction's to say: read here, the extraction is cached with the rest,
+    // and the parse that follows reads it back instead of extracting the PDF again.
+    const summary = op === "pagesNeedingOcr" ? await addon.pdfPagesNeedingOcr(bytes, request)
+      : await addon.preparePdfDocument(bytes, request);
     const written = files(request.cacheDir).filter((path) => given.get(path) !== fs.statSync(path).size)
       .map((path) => [path, new Uint8Array(fs.readFileSync(path))]);
     volume.reset();
-    // The engine's memory, which never shrinks, tells the pool when to start this parser afresh.
-    self.postMessage({ id, summary, files: written, memory: memory.buffer.byteLength },
-      written.map(([, content]) => content.buffer));
+    self.postMessage({ id, summary, files: written }, written.map(([, content]) => content.buffer));
   } catch (error) {
     volume.reset();
     self.postMessage({ id, error: error instanceof Error ? error.message : String(error) });

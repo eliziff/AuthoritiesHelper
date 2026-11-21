@@ -77,15 +77,14 @@ export function createAuthoritiesOperations() {
       if (!input.body && unit.kind !== "footnote") continue;
       const authority = occurrence.authorityId ? draft.authorities[occurrence.authorityId] : null;
       const page = sourceUrl(occurrence.link || (authority && ((authority.kind === "legislation"
-        ? native.canliiLawUrl(authority.citation) : input.neutralOnly ? native.canliiCaseUrl([authority.citation], "en", null)
-          : native.citationEngineCall("canliiAliasTarget", { target: authority.citation }) as string | null)
+        ? authority.canlii?.find((page) => page.legislation && page.en)?.en : input.neutralOnly ? authority.canlii?.find((page) => !page.legislation && page.en)?.en
+          : native.canliiAliasTarget(authority.citation))
         ?? authoritySourceUrl(authority))) || "");
       if (!page) continue;
       // The pinpoints as the import read them, at the words the unit writes for each.
       const pinpoints = occurrence.pinpoints.flatMap(({ kind, start, end, first, last }) => start === undefined || end === undefined
         ? [] : [{ kind, span: { start, end, text: unit.text.slice(start, end) }, first: first ?? "", last }]);
-      const numbers = (pinpoints.length ? native.citationEngineCall("pinpointLinks", { pinpoints, url: page }) as
-        Array<{ pinpoint: number; start: number; end: number; text: string; url: string }> : [])
+      const numbers = (pinpoints.length ? native.pinpointLinks(pinpoints, page) : [])
         .map(({ pinpoint, start, end, text, url }) => ({ span: { start: pinpoints[pinpoint].span.start + start,
           end: pinpoints[pinpoint].span.start + end, text }, url }));
       const link = input.wholePinpoint && numbers[0]?.url || page;

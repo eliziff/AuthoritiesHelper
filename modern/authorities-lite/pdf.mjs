@@ -5,10 +5,7 @@ import { cropToPdfTransform } from '../../../legal-browser-ocr/text-layer.js';
 import { recognizePage } from './ocr.mjs';
 import { assetURL } from '../browser-ocr/assets.mjs';
 import { findTargets, initialMarks } from './domain.mjs';
-import { caller } from './engine.mjs';
 import { verifyIdentity } from '../../../shared/folder-pdf-match.mjs';
-import { ANNOTATION_SCHEMA } from '../../../shared/pdf-annotations.mjs';
-import { annotatePdf } from '../../../shared/pdf-annotation-writer.mjs';
 
 export async function hash(bytes) { return Array.from(new Uint8Array(await crypto.subtle.digest('SHA-256', bytes)), b => b.toString(16).padStart(2, '0')).join(''); }
 const clamp = value => Math.max(0, Math.min(1, value));
@@ -74,7 +71,7 @@ export async function inspectPdf(data, engine, progress = () => {}, signal, expe
   progress('Reading PDF');
   const opening = options.opening ?? await inspectOpening(data, engine);
   signal?.throwIfAborted();
-  if (expectedRecord && options.verify !== false) verifyIdentity(opening.pages, expectedRecord, caller(engine));
+  if (expectedRecord && options.verify !== false) verifyIdentity(opening.pages, expectedRecord, engine);
   const reading = await readPdf(data, engine, { signal, progress, recognize: options.recognize !== false });
   reading.pages.splice(0, opening.pages.length, ...opening.pages);
   const pageBindings = engine.pdfPageMap(reading.native, expectedRecord?.aliases ?? []);
@@ -107,10 +104,9 @@ export async function attachFindings(document, record, engine) {
 }
 
 // A recognized scan first gets its searchable text layer; the engine then appends the annotations and disarms active
-// content (shared/pdf-annotation-writer.mjs, as full Authorities writes them).
+// content (pdfWriteAnnotations, as full Authorities writes them).
 export async function exportPdf(document, engine) {
   const recognized = document.ocrPages.some(page => page.lines.length);
   const data = recognized ? await createSearchablePdf({ pdfBytes: document.data, pages: document.ocrPages }) : document.data;
-  return annotatePdf(engine, data, { schemaVersion: ANNOTATION_SCHEMA, sourceSha256: document.sourceSha256, marks: document.marks },
-    'authorities-html', { disarm: true });
+  return engine.pdfWriteAnnotations(data, document.marks, 'authorities-html', true).bytes;
 }

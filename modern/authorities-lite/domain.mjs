@@ -1,12 +1,12 @@
 // MIT. Citation recognition and structural boundaries belong to the shared Rust engine.
-import { citationCall, extractCitations } from './engine.mjs';
+import { extractCitations } from './engine.mjs';
 export { canliiFileCitation } from '../../../shared/folder-pdf-match.mjs';
-export const key = (text, engine) => citationCall(engine, 'keyForText', { text: String(text || '') }).key;
+export const key = (text, engine) => engine.citationKeyForText(String(text || '')).key;
 /** The style of cause a decision prints before its own citation, as a CanLII PDF opens: "Citation: Pell v
  *  Marlow Holdings, 2030 ABKB 12" gives "Pell v Marlow Holdings". A caption that is not a plain "Name, citation" (a label such as "Neutral
  *  citation:" or a heading's bracket read into the name) names nothing. */
-export const captionStyleOfCause = (text, record, engine) => citationCall(engine, 'captionStyleOfCause',
-  { text: String(text), keys: [...new Set(record.aliases.map(alias => key(alias, engine)).filter(Boolean))] });
+export const captionStyleOfCause = (text, record, engine) => engine.captionStyleOfCause(String(text),
+  [...new Set(record.aliases.map(alias => key(alias, engine)).filter(Boolean))]);
 export const targetLabel =t => `${t.kind === 'page' ? 'Page' : 'Para'} ${t.value}${t.item ? ` · item ${t.item}` : ''}`;
 /** The paragraphs or pages a pinpoint names, a range written out by the engine (expandLabels). */
 export function expandLocator({ kind, first, last }, engine) {

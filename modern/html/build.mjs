@@ -15,6 +15,7 @@ import { gzipSync } from "node:zlib";
 import { bundleRuntime } from "./runtime-bundle.mjs";
 import { cached, inputStamp } from "./build-cache.mjs";
 import { withContentSecurityPolicy } from "./content-policy.mjs";
+import { payloadBlocks } from "./payload-blocks.mjs";
 import { DEFAULT_SERVICE_URL } from "../provider-pdf-service.mjs";
 
 // The Beaver checkout being built: the one a build names (BEAVER_CHECKOUT; a worktree reaches this folder by a link),
@@ -67,6 +68,8 @@ async function buildFrontend(release, entry, store, native) {
         // Another app built on this page (ALR, Authority Linker) starts from its own entry, outside the
         // frontend: its packages are the frontend's, so the page holds one React.
         if (entry && /[\\/]authoritiesMain\.tsx$/u.test(source)) return entry;
+        // "beaver/…" names a file of this checkout, as in the runtime's bundle (an app's own plugin).
+        if (source.startsWith('beaver/')) return this.resolve(path.join(repo, source.slice('beaver/'.length)), importer, { skipSelf: true });
         if (entry && importer && /^[@\w]/u.test(source) && !source.startsWith('@/') &&
             (!path.resolve(importer).startsWith(repo) || path.resolve(importer).startsWith(path.dirname(entry))))
           return this.resolve(source, path.join(frontend, 'src/authoritiesMain.tsx'), { skipSelf: true });
@@ -157,9 +160,9 @@ export async function buildAuthoritiesHtml(output, { release = false, app, asset
   const flavour = pdfs ? "" : "-word", engineFlags = `${pdfs ? "" : " --word"}${release ? " --release" : ""}`;
   const built = (profile) => path.join(engineCrate, `target/wasm32-wasip1/${profile}/legal_structure_node${flavour}.wasm`);
   const stamp = (file) => statSync(file, { throwIfNoEntry: false })?.mtimeMs ?? 0;
-  const artifact = release || stamp(built("release")) >= stamp(built("debug")) ? built("release") : built("debug");
+  const artifact = release || stamp(built("release")) >= stamp(built("iterate")) ? built("release") : built("iterate");
   if (!native && !existsSync(artifact)) throw new Error(`Browser engine missing. Run node AuthoritiesHelper/modern/html/build-engine.mjs${engineFlags} first.`);
-  if (!native && release && stamp(built("debug")) > stamp(artifact))
+  if (!native && release && stamp(built("iterate")) > stamp(artifact))
     throw new Error(`The optimized engine is older than the engine's latest build. Run node AuthoritiesHelper/modern/html/build-engine.mjs${engineFlags} first.`);
   const engine = native ? null : withoutGrammarNotes(readFileSync(artifact));
   // The build's own code: a change to how it builds reruns its steps.
@@ -214,7 +217,10 @@ export async function buildAuthoritiesHtml(output, { release = false, app, asset
   const packed = native ? [] : Object.keys(ocr).filter(name => Buffer.from(ocr[name], 'base64').length > 1024);
   for (const name of packed) ocr[name] = gzip(Buffer.from(ocr[name], "base64"));
   const payload = {
-    ...!native && { runtime: gzip(Buffer.from(runtime.code)), engine: gzip(engine) }, ocr: { ...ocr, gzip: packed },
+    // The engine's id names the warmed memory a browser keeps of it (engine-image-store.mjs): the engine's bytes and
+    // the runtime's, whose host that memory was taken under.
+    ...!native && { runtime: gzip(Buffer.from(runtime.code)), engine: gzip(engine),
+      engineId: sha256(Buffer.concat([engine, Buffer.from(runtime.code)])).slice(0, 32) }, ocr: { ...ocr, gzip: packed },
     ...pdfs ? {
       viewerPdfWorker: gzip(pdfWorker),
       pdfDecoders: Object.fromEntries(["jbig2.wasm", "openjpeg.wasm", "qcms_bg.wasm"]
@@ -224,11 +230,8 @@ export async function buildAuthoritiesHtml(output, { release = false, app, asset
     } : { pdfDecoders: {}, fonts: {} },
   };
   for (const name of readdirSync(gzipDir)) if (!packedNow.has(name)) rmSync(path.join(gzipDir, name), { force: true });
-  // The payload is data, never script: each large string goes in a data element after the page, which the
-  // browser neither compiles nor runs, and the bridge carries the payload's shape, naming each element.
-  const blocks = [];
-  const shape = JSON.stringify(payload, (_key, value) =>
-    typeof value === "string" && value.length > 1024 ? { "#": blocks.push(value) - 1 } : value);
+  // The payload is data, never script (payload-blocks.mjs): the bridge carries its shape.
+  const { shape, html: blocks } = payloadBlocks(payload);
   const [bridgeHead, ...bridgeTail] = (await bundleScript("page-bridge.mjs",
     { __OCR_RUNTIME_SHA256__: JSON.stringify(ocrKey) })).split("__AUTHORITIES_PAYLOAD__");
   assert.equal(bridgeTail.length, 1, "The page bridge must read its payload once");
@@ -241,8 +244,7 @@ export async function buildAuthoritiesHtml(output, { release = false, app, asset
     .replace("</head>", () => `<style>${css.replaceAll("</style", "<\\/style")}</style>\n` +
       `<script>${inline(bridge)}</script>\n</head>`)
     // The app starts as soon as it is read, ahead of the payload, so the first screen draws while the rest parses.
-    .replace("</body>", () => `<script type="module" async>${inline(script)}</script>\n${blocks.map((block, index) =>
-      `<script type="text/plain" id="authorities-payload-${index}">${block}</script>`).join("\n")}\n</body>`);
+    .replace("</body>", () => `<script type="module" async>${inline(script)}</script>\n${blocks}\n</body>`);
   assert(!/\b(?:src|href)="\/(?:assets|src)\//u.test(page), "Authorities.html still references a build file");
   // The hosts the runtime reaches (undici.mjs), unless the app names its own.
   const connectSources = app?.connectSources ?? ["https://api.a2aj.ca", "https://laws-lois.justice.gc.ca",

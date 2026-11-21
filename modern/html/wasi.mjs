@@ -20,8 +20,8 @@ class WasiExit extends Error {
  *  @param {{ size(path: string): number | undefined, read(path: string, target: Uint8Array, position: number): number }}
  *    [options.mounted] files read in place from elsewhere (the stores the user picked), whose paths in `fs` stand in
  *    for them */
-export function createWasi(fs, { stdout = console.log, stderr = console.error, env = {}, mounted } = {}) {
-  let memory;
+export function createWasi(fs, { stdout = console.log, stderr = console.error, env = {}, mounted, written } = {}) {
+  let memory, exports;
   const view = () => new DataView(memory.buffer);
   const bytes = () => new Uint8Array(memory.buffer);
   const decoder = new TextDecoder(), encoder = new TextEncoder();
@@ -76,6 +76,65 @@ export function createWasi(fs, { stdout = console.log, stderr = console.error, e
       out.setBigUint64(pointer + offset, BigInt(Math.round((time ?? 0) * 1e6)), true);
   };
 
+  // One of the engine's requests (legal-structure-features http.rs) carried by an XHR: waited on here, or, given
+  // `answered`, begun and its reply handed to that.
+  const carry = ({ url, accept, body, contentType, authorization }, answered) => {
+    const request = new XMLHttpRequest();
+    const reply = () => request.status ? { status: request.status, body: request.responseText,
+      retryAfter: request.getResponseHeader("retry-after") } : { failure: "unreachable" };
+    try {
+      request.open(body == null ? "GET" : "POST", url, !!answered);
+      request.timeout = 15_000;
+      request.setRequestHeader("Accept", accept);
+      if (body != null) request.setRequestHeader("Content-Type", contentType);
+      if (authorization != null) request.setRequestHeader("Authorization", authorization);
+      if (answered) {
+        request.onload = () => answered(reply());
+        request.onerror = request.onabort = () => answered({ failure: "unreachable" });
+        request.ontimeout = () => answered({ failure: "timeout" });
+      }
+      request.send(body);
+      return answered ? undefined : reply();
+    } catch (error) {
+      const failed = { failure: error?.name === "TimeoutError" ? "timeout" : "unreachable" };
+      return answered ? answered(failed) : failed;
+    }
+  };
+  // Requests begun are out four at a time, as the lookups of a runtime with threads are (mapBounded), however many
+  // calls ask at once: the sources answering them count and limit requests. One asked while it is already out for
+  // another call is that same request (several lookups begin by asking what their source covers).
+  const queued = [], flying = new Map();
+  let flights = 0;
+  const begun = (asked) => {
+    const go = (answered) => { flights += 1; carry(JSON.parse(asked), (answer) => { flights -= 1; queued.shift()?.(); answered(answer); }); };
+    const reply = new Promise((answered) => { if (flights < 4) go(answered); else queued.push(() => go(answered)); })
+      .finally(() => flying.delete(asked));
+    flying.set(asked, reply);
+    return reply;
+  };
+  // The engine call being made by `pass`: the replies its requests have had, and how many of each it has taken.
+  let passing = null;
+  // The reply goes back in a frame the engine allocated, its length first. A call made by `pass` is not held up by a
+  // request: it takes the replies earlier calls waited for, in the order it asked, and the first request it has no
+  // reply to is begun and the engine told so (`pending`), as it is of each after it, which may hang on that reply.
+  const send = (pointer, length) => {
+    const asked = text(pointer, length);
+    let reply;
+    if (!passing) reply = carry(JSON.parse(asked));
+    else {
+      const { replies, taken } = passing, had = replies.get(asked) ?? [], turn = taken.get(asked) ?? 0;
+      taken.set(asked, turn + 1);
+      if (turn < had.length) reply = had[turn];
+      else {
+        passing.waiting ??= (flying.get(asked) ?? begun(asked)).then((answer) => { replies.set(asked, [...had, answer]); });
+        reply = { pending: true };
+      }
+    }
+    const out = encoder.encode(JSON.stringify(reply)), frame = exports.authorities_alloc(out.length + 4);
+    view().setUint32(frame, out.length, true);
+    bytes().set(out, frame + 4);
+    return frame;
+  };
   const imports = {
     args_get: () => ERRNO.SUCCESS,
     args_sizes_get: (count, size) => { view().setUint32(count, 0, true); view().setUint32(size, 0, true); return 0; },
@@ -264,6 +323,7 @@ export function createWasi(fs, { stdout = console.log, stderr = console.error, e
       const from = resolve(fd, oldPointer, oldLength), to = resolve(newFd, newPointer, newLength);
       if (!from || !to) return ERRNO.BADF;
       fs.renameSync(from, to);
+      written?.(to);
     }),
     path_unlink_file: (fd, pointer, length) => guard(() => {
       const target = resolve(fd, pointer, length);
@@ -291,6 +351,7 @@ export function createWasi(fs, { stdout = console.log, stderr = console.error, e
         if (!stat && !(oflags & OFLAGS.CREAT)) return ERRNO.NOENT;
         const flags = write ? (oflags & OFLAGS.TRUNC || !stat ? "w+" : "r+") : "r";
         const handle = fs.openSync(target, flags);
+        if (write) written?.(target);
         fds.set(nextFd, { kind: "file", handle, position: 0, append: !!(fdflags & FDFLAGS_APPEND) });
       }
       view().setUint32(openedPointer, nextFd, true);
@@ -298,7 +359,7 @@ export function createWasi(fs, { stdout = console.log, stderr = console.error, e
     }),
   };
   return {
-    imports: { wasi_snapshot_preview1: imports },
+    imports: { wasi_snapshot_preview1: imports, authorities: { send } },
     /** Close the files an abandoned instance left open. */
     close() {
       for (const [fd, entry] of fds) if (entry.kind === "file" && !entry.mounted) {
@@ -306,7 +367,16 @@ export function createWasi(fs, { stdout = console.log, stderr = console.error, e
         fds.delete(fd);
       }
     },
-    /** Bind the instance's memory; the engine is a reactor with no start function. */
-    initialize(instance) { memory = instance.exports.memory; instance.exports._initialize?.(); },
+    /** Bind the instance's memory; the engine is a reactor with no start function. An instance whose memory is already
+     *  a warmed engine's (the whole memory of an engine of this module, taken between two of its calls) runs no
+     *  constructors: they ran in the engine that memory was taken from, and it is that engine as it then was. */
+    initialize(instance, warmed = false) { ({ exports } = instance); memory = exports.memory; if (!warmed) exports._initialize?.(); },
+    /** One engine call (`call`) that waits on no request: `replies` holds those its earlier makings waited for, and is
+     *  the caller's to keep between them. Returns what it returned and, where it began a request, the promise of that
+     *  reply, after which the call is made again and what this one returned dropped. */
+    pass(replies, call) {
+      const made = passing = { replies, taken: new Map(), waiting: null };
+      try { return { reply: call(), waiting: made.waiting }; } finally { passing = null; }
+    },
   };
 }

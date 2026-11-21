@@ -1,4 +1,4 @@
-import { citationCall, extractCitations } from './engine.mjs';
+import { extractCitations } from './engine.mjs';
 import { key } from './domain.mjs';
 import { acquirePdf, readBounded, LIMITS } from './network.mjs';
 import { hasPdfEndMarker } from '../../../shared/pdf-integrity.mjs';
@@ -7,7 +7,7 @@ export function aliasTarget(citation, engine) {
   return extractCitations(engine, citation).find(citation => citation.alias)?.alias.citation;
 }
 export function canliiPdf(citation, engine) {
-  return citationCall(engine, 'canliiAliasTarget', { target: citation, pdf: true });
+  return engine.canliiAliasTarget(citation, false, true);
 }
 export function serviceURL(raw, path = '/health') {
   const url = new URL(raw);

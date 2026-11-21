@@ -20,15 +20,9 @@ export async function createEngine(bytes, recognizePdf, createParser) {
   }
   await ready();
   return Object.assign(createStructureAddon({ instantiate: () => current, prepare: ready },
-    bytes => bytes, recognizePdf, createParser?.(module)), { ready });
+    bytes => bytes, recognizePdf, { parser: createParser?.(module) }), { ready });
 }
-
-export function citationCall(engine, method, request) {
-  return engine.citationEngineCall(method, request);
-}
-/** The engine as the shared folder matcher calls it. */
-export const caller = engine => (method, request) => citationCall(engine, method, request);
 
 export function extractCitations(engine, text) {
-  return citationCall(engine, 'extract', { text, offsetUnit: 'utf16', options: { resolve: false, parallel: false } }).citations;
+  return engine.citationExtract(text, { resolve: false, parallel: false }, 'utf16').citations;
 }

@@ -58,8 +58,9 @@ export async function writeCrateLicenses(out, cache, { manifest = path.join(crat
   for (const item of [...linked].map((id) => packages.get(id)).filter((item) => item.source)
     .sort((a, b) => a.name.localeCompare(b.name))) {
     const dir = path.dirname(item.manifest_path);
-    let texts = readdirSync(dir).filter((name) => /^(licen[cs]e|copying|notice|copyright|unlicense)/i.test(name))
-      .map((name) => readFileSync(path.join(dir, name), 'utf8'));
+    let texts = readdirSync(dir, { withFileTypes: true })
+      .filter((entry) => entry.isFile() && /^(licen[cs]e|copying|notice|copyright|unlicense)/i.test(entry.name))
+      .map((entry) => readFileSync(path.join(dir, entry.name), 'utf8'));
     if (!texts.length) {
       // Published without its license file: the repository's, at the commit the crate was published from, else the
       // standard text of each license the crate declares (SPDX's license list).

@@ -1,16 +1,18 @@
 import {useRef,useState,useSyncExternalStore} from 'react';import {createRoot} from 'react-dom/client';import {flushSync} from 'react-dom';
 import {AlertTriangle,CheckCircle2,Circle,Download,ExternalLink,Eye,FilePlus2,FileText,FolderSearch,ArrowLeft,Globe,Highlighter,Loader2,Redo2,Settings,SquareDashed,TextSelect,Undo2,Search,Square,X} from 'lucide-react';
-import {createEngine,caller} from './engine.mjs';import {assetsReady,bytes} from '../browser-ocr/assets.mjs';
+import {createEngine} from './engine.mjs';import {assetsReady,bytes} from '../browser-ocr/assets.mjs';
 import {parseInstructions,key,targetLabel,canliiFileCitation,captionStyleOfCause} from './domain.mjs';
 import {canliiPdf,resolveRecord,retrievePdf,download,makeZip,DEFAULT_SERVICE_URL} from './client.mjs';
 import {inspectPdf,inspectOpening,attachFindings,exportPdf,recognizePdf} from './pdf.mjs';import {makeViewer} from './viewer.mjs';
 import {headerIdentities,headerText,matchFolderPdf} from '../../../shared/folder-pdf-match.mjs';import {folderWatch} from '../../../shared/folder-watch.mjs';import {publisherOpenUrl} from '../../../backend/src/lib/legalSourcePresentation.ts';
 import {PdfPageNavigation} from '../../../frontend/src/app/components/shared/views/PdfPageNavigation.tsx';
-import {pdfParser} from '../html/pdf-parse-pool.mjs';
+import {pdfParser} from '../html/pdf-parse-pool.mjs';import {lazy} from '../html/payload-blocks.mjs';
+// The page names its assets, each read from its data element when first used (build.mjs).
+globalThis.AUTHORITIES_ASSETS=lazy(globalThis.AUTHORITIES_ASSETS);
 
 // Application state lives outside React so long-running work mutates it directly; emit() re-renders.
 // `run` is the one operation under way, what stops it and the record it is on; null when nothing is.
-const records=[],listeners=new Set();let version=0,engine,call,run=null,activeRecord,message='Loading the local parser…',paste='',parseTimer;
+const records=[],listeners=new Set();let version=0,engine,run=null,activeRecord,message='Loading the local parser…',paste='',parseTimer;
 const emit=()=>{version++;for(const l of listeners)l();};
 const notice=text=>{message=text;emit();};
 const settings=()=>({url:DEFAULT_SERVICE_URL});
@@ -72,7 +74,7 @@ async function upload(files,explicit){
     if(record){if(record.document&&!confirm(`Replace the PDF and highlights for ${record.citation}?`))continue;record.filenameMatched=false;await bind(record,data,signal,{verify:false});}
     else{
       notice(`Identifying ${file.name}`);const doc=await inspectPdf(data,engine,s=>notice(`${file.name}: ${s}`),signal);
-      const identities=new Set(headerIdentities(doc.pages,call).map(m=>m.key).filter(Boolean));const matches=keyedRecords.filter(r=>[...r.keys].some(identity=>identities.has(identity))).map(r=>r.record);
+      const identities=new Set(headerIdentities(doc.pages,engine).map(m=>m.key).filter(Boolean));const matches=keyedRecords.filter(r=>[...r.keys].some(identity=>identities.has(identity))).map(r=>r.record);
       if(matches.length===1)record=matches[0];
       else {const id='upload:'+doc.sourceSha256;record=records.find(r=>r.id===id);
         if(!record){record={id,citation:file.name.replace(/\.pdf$/i,''),name:file.name.replace(/\.pdf$/i,''),aliases:[],targets:[],enabled:true,manualOnly:true};records.push(record);}}
@@ -129,7 +131,7 @@ async function addFromFolder(files,quiet=false){
    let prepared;
    try{
     const data=new Uint8Array(await file.arrayBuffer());prepared=await inspectOpening(data,engine);
-    const match=await matchFolderPdf(file.name,prepared.pages,pending,call);if(!match)continue;
+    const match=await matchFolderPdf(file.name,prepared.pages,pending,engine);if(!match)continue;
     const record=match.record;job.record=record;record.filenameMatched=match.method==='filename';
     await bind(record,data,signal,{opening:prepared,recognize:false,verify:false});added++;
     // An authority listed by its citation alone takes the style of cause its PDF's caption prints.
@@ -294,7 +296,7 @@ document.getElementById('viewer-download').onclick=()=>activeRecord&&saveRecord(
 createRoot(document.getElementById('root')).render(<App/>);
 try{await assetsReady(['structure','pdfWorker']);engine=await createEngine(bytes('structure'),recognizePdf,module=>{
  pdfParser.start(module,{get:async()=>null,put(){}});return pdfParser;
-});call=caller(engine);notice('');if(paste.trim())parse().catch(e=>notice(e.message));}catch(error){notice(`Runtime failed: ${error.message}`);}
+});notice('');if(paste.trim())parse().catch(e=>notice(e.message));}catch(error){notice(`Runtime failed: ${error.message}`);}
 // A folder kept from an earlier visit is watched again, or asked for on the next click.
 keptFolder().then(async dir=>{if(dir)await folder.restore(dir);}).catch(()=>{});
 window.addEventListener('focus',()=>folder.look());
