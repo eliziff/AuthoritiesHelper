@@ -53,10 +53,14 @@ let nextId = 0;
 // The runtime is carried gzipped: it is inflated off the main thread, then started as its Worker.
 let runtimeCode;
 // The engine, compiled once as it streams in, for every runtime the page starts: a compiled module is shared, not copied.
-let engineModule;
+let engineModule, docAsset;
 const compiledEngine = () => engineModule ??= parsed.then(() => payload.engine).then((engine) => inflateOnce(
   typeof engine === "string" ? engine : { url: new URL(engine.url, location.href).href })).then((response) =>
   WebAssembly.compileStreaming(new Response(response.body, { headers: { "Content-Type": "application/wasm" } })));
+const preparedDoc = () => docAsset ??= parsed.then(() => payload.doc).then((doc) => doc
+  ? inflateOnce(typeof doc === "string" ? doc : { url: new URL(doc.url, location.href).href })
+      .then((response) => response.arrayBuffer()).then((buffer) => new Uint8Array(buffer))
+  : null);
 
 /** The program's runtime as a Worker is spoken to: messages go in POST bodies, in order, and come back from a
  *  request the program holds until it has some. Bytes travel as bytes (runtime-frames.mjs). */
@@ -97,9 +101,9 @@ function startRuntime() {
 const pending = new Map(), recognition = new Map();
 let worker, failure = null, engineBytes = 0;
 // The draft's runtime starts from a warmed engine's memory where the page kept one (engine-image-store.mjs).
-const ready = (native ? Promise.resolve([null, null, null]) : Promise.all([runtimeCode ??= parsed.then(() => inflateOnce(payload.runtime))
-  .then(response => response.blob()), compiledEngine(), readEngineImage(payload.engineId)]))
-  .then(([code, module, image]) => new Promise((resolve, reject) => {
+const ready = (native ? Promise.resolve([null, null, null, null]) : Promise.all([runtimeCode ??= parsed.then(() => inflateOnce(payload.runtime))
+  .then(response => response.blob()), compiledEngine(), readEngineImage(payload.engineId), preparedDoc()]))
+  .then(([code, module, image, doc]) => new Promise((resolve, reject) => {
   const workerUrl = code && URL.createObjectURL(new Blob([code], { type: "text/javascript" }));
   worker = native ? nativeChannel(native) : new Worker(workerUrl, { name: "authorities-runtime" });
   const stop = (message) => {
@@ -163,7 +167,7 @@ const ready = (native ? Promise.resolve([null, null, null]) : Promise.all([runti
     else if (data.type === "error") request.fail(Object.assign(new Error(data.message), { status: data.status }));
   };
   // The runtime warms its engine before its first document (runtime-worker.mjs).
-  worker.postMessage(native ? { type: "init" } : { type: "init", warm: true, module, engineId: payload.engineId, image,
+  worker.postMessage(native ? { type: "init" } : { type: "init", warm: true, module, engineId: payload.engineId, image, doc,
     providerServiceUrl: globalThis.ALR_PROVIDER_SERVICE_URL
     ? new URL(globalThis.ALR_PROVIDER_SERVICE_URL, location.href).href : undefined,
     pdfServiceUrl: globalThis.ALR_PDF_SERVICE_URL ? new URL(globalThis.ALR_PDF_SERVICE_URL, location.href).href : undefined });

@@ -216,11 +216,14 @@ export async function buildAuthoritiesHtml(output, { release = false, app, asset
   };
   const packed = native ? [] : Object.keys(ocr).filter(name => Buffer.from(ocr[name], 'base64').length > 1024);
   for (const name of packed) ocr[name] = gzip(Buffer.from(ocr[name], "base64"));
+  const docPackPath = path.join(repo, "legal-pdf-parser/runtime/doc/doc.safetensors");
+  const docBytes = pdfs && !native && existsSync(docPackPath) ? readFileSync(docPackPath) : null;
   const payload = {
     // The engine's id names the warmed memory a browser keeps of it (engine-image-store.mjs): the engine's bytes and
     // the runtime's, whose host that memory was taken under.
     ...!native && { runtime: gzip(Buffer.from(runtime.code)), engine: gzip(engine),
-      engineId: sha256(Buffer.concat([engine, Buffer.from(runtime.code)])).slice(0, 32) }, ocr: { ...ocr, gzip: packed },
+      ...docBytes && { doc: gzip(docBytes) },
+      engineId: sha256(Buffer.concat([engine, Buffer.from(runtime.code), ...docBytes ? [docBytes] : []])).slice(0, 32) }, ocr: { ...ocr, gzip: packed },
     ...pdfs ? {
       viewerPdfWorker: gzip(pdfWorker),
       pdfDecoders: Object.fromEntries(["jbig2.wasm", "openjpeg.wasm", "qcms_bg.wasm"]

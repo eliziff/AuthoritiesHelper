@@ -146,6 +146,10 @@ self.onmessage = async ({ data }) => {
       // structureNative() checks that its engine file exists before loading it.
       fs.mkdirSync("/engine", { recursive: true });
       fs.writeFileSync(ENGINE_PATH, "");
+      if (data.doc) {
+        fs.mkdirSync("/doc", { recursive: true });
+        fs.writeFileSync("/doc/doc.safetensors", data.doc);
+      }
       // A publisher's original the page kept from an earlier fetch stands in for one it blocked now.
       operations = createAuthoritiesOperations({ services: { ...authoritySourceServices, stored: keptPdf },
         citedCases: __CASE_MISMATCH_MODE__ });
