@@ -11,9 +11,10 @@ const flags = process.argv.slice(2);
 // engine of a page that reads no PDFs (Authority Linker). --lite: the PDF engine without the local stores (no SQLite).
 // A variant is the engine crate's own features alone (native/legal-structure-node/Cargo.toml), so every crate below
 // builds one way for all of them. Each restricted build lives beside the full engine under its own name.
-const lite = flags.includes("--lite"), release = flags.includes("--release"), word = flags.includes("--word"), doc = flags.includes("--doc");
-if (flags.some(flag => !["--lite", "--release", "--word", "--doc"].includes(flag)) || lite && word || doc && word)
-  throw new Error("Use build-engine.mjs [--lite | --word] [--doc] [--release]; Cargo overrides are not accepted");
+const lite = flags.includes("--lite"), release = flags.includes("--release"), word = flags.includes("--word"),
+  alr = flags.includes("--alr"), doc = flags.includes("--doc");
+if (flags.some(flag => !["--lite", "--release", "--word", "--alr", "--doc"].includes(flag)) || lite + word + alr > 1 || doc && word)
+  throw new Error("Use build-engine.mjs [--lite | --word | --alr] [--doc] [--release]; Cargo overrides are not accepted");
 const profile = release ? "page" : "iterate";
 // The Beaver checkout being built: the one a build names (BEAVER_CHECKOUT; a worktree reaches this folder by a link),
 // else the one holding this folder.
@@ -35,16 +36,16 @@ const run = (command, args, options) => new Promise((resolve, reject) => {
   child.once("exit", code => code === 0 ? resolve() : reject(new Error(`${command} failed (${code})`)));
 });
 await run("cargo", ["rustc", "--locked", "--offline", "--profile", profile, "--lib", "--crate-type", "cdylib",
-  // A page's engine: the full one (Authorities, ALR) reads no workbook, slide or email (the addon's `formats`).
-  "--no-default-features", "--features", `${word ? "docx,binding-types" : lite ? "legalpdf,binding-types" : "legalpdf,stores,alr,binding-types"}${doc ? ",doc" : ""}`,
+  // A page's engine: Authorities reads PDFs, Word documents, and local SQLite stores; ALR adds --alr; Word-only reads no PDFs.
+  "--no-default-features", "--features", `${word ? "docx" : lite ? "legalpdf" : alr ? "legalpdf,stores,alr" : "legalpdf,stores"}${doc ? ",doc" : ""}`,
   "--target", target, "--manifest-path", manifest], { cwd: repo, env });
 const built = path.join(targetDir, target, profile, "legal_structure_node.wasm");
 // A shipped engine is read from the release folder, under its variant's name; binaryen's optimizer no longer runs over
 // it (its inlining cost a first import as cross-crate inlining does). A restricted engine is moved, so the full
 // engine's name never holds one.
 const placed = path.join(targetDir, target, release ? "release" : profile,
-  `legal_structure_node${word ? "-word" : lite ? "-lite" : ""}.wasm`);
+  `legal_structure_node${word ? "-word" : lite ? "-lite" : alr ? "-alr" : ""}.wasm`);
 if (placed !== built) {
   mkdirSync(path.dirname(placed), { recursive: true });
-  (word || lite ? renameSync : copyFileSync)(built, placed);
+  (word || lite || alr ? renameSync : copyFileSync)(built, placed);
 }

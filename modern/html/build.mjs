@@ -157,7 +157,8 @@ export async function buildAuthoritiesHtml(output, { release = false, doc = fals
   const native = !!app?.nativeRuntime, pdfs = app?.pdfs !== false;
   // A dev page takes the engine built last, fast to compile; a release page only the optimized one,
   // and never one older than the engine's latest changes. A page that reads no PDFs takes the Word-only engine.
-  const flavour = pdfs ? "" : "-word", engineFlags = `${pdfs ? "" : " --word"}${release ? " --release" : ""}`;
+  const flavour = !pdfs ? "-word" : app?.alr ? "-alr" : "",
+    engineFlags = `${!pdfs ? " --word" : app?.alr ? " --alr" : ""}${release ? " --release" : ""}`;
   const built = (profile) => path.join(engineCrate, `target/wasm32-wasip1/${profile}/legal_structure_node${flavour}.wasm`);
   const stamp = (file) => statSync(file, { throwIfNoEntry: false })?.mtimeMs ?? 0;
   const artifact = release || stamp(built("release")) >= stamp(built("iterate")) ? built("release") : built("iterate");
