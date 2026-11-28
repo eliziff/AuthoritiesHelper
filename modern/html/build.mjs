@@ -4,6 +4,7 @@
 //
 //   node AuthoritiesHelper/modern/html/build.mjs [output.html] [--release]
 import { browserOcrAssets, browserOcrKey } from '../browser-ocr/package.mjs';
+import { encodeBase122 } from "../browser-ocr/packed-asset.mjs";
 import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, renameSync, rmSync, statSync, writeFileSync } from "node:fs";
@@ -207,13 +208,13 @@ export async function buildAuthoritiesHtml(output, { release = false, doc = fals
   const gzipDir = path.join(cacheDir, "gzip"), packedNow = new Set();
   mkdirSync(gzipDir, { recursive: true });
   const gzip = (bytes) => {
-    const level = release ? 9 : 1, file = path.join(gzipDir, `${sha256(bytes)}-${level}`);
+    const level = release ? 9 : 1, file = path.join(gzipDir, `${sha256(bytes)}-${level}.gz`);
     packedNow.add(path.basename(file));
-    if (existsSync(file)) { const packed = readFileSync(file, "utf8"); return asset ? asset(Buffer.from(packed, "base64")) : packed; }
-    const packed = gzipSync(bytes, { level }).toString("base64");
-    writeFileSync(`${file}.${process.pid}`, packed);
+    if (existsSync(file)) { const gz = readFileSync(file); return asset ? asset(gz) : encodeBase122(gz); }
+    const gz = gzipSync(bytes, { level });
+    writeFileSync(`${file}.${process.pid}`, gz);
     renameSync(`${file}.${process.pid}`, file);
-    return asset ? asset(Buffer.from(packed, "base64")) : packed;
+    return asset ? asset(gz) : encodeBase122(gz);
   };
   const packed = native ? [] : Object.keys(ocr).filter(name => Buffer.from(ocr[name], 'base64').length > 1024);
   for (const name of packed) ocr[name] = gzip(Buffer.from(ocr[name], "base64"));
