@@ -164,7 +164,8 @@ const ready = (native ? Promise.resolve([null, null, null, null]) : Promise.all(
     else if (data.type === "quote-progress") request.quoteProgress?.(data.value);
     else if (data.type === "source-progress") request.sourceProgress?.(data.value);
     else if (data.type === "result") request.resolve(data.result);
-    else if (data.type === "error") request.fail(Object.assign(new Error(data.message), { status: data.status }));
+    else if (data.type === "error") request.fail(Object.assign(new Error(data.message), { status: data.status,
+      ...(data.code ? { code: data.code } : {}) }));
   };
   // The runtime warms its engine before its first document (runtime-worker.mjs).
   worker.postMessage(native ? { type: "init" } : { type: "init", warm: true, module, engineId: payload.engineId, image, doc,
@@ -173,15 +174,17 @@ const ready = (native ? Promise.resolve([null, null, null, null]) : Promise.all(
     pdfServiceUrl: globalThis.ALR_PDF_SERVICE_URL ? new URL(globalThis.ALR_PDF_SERVICE_URL, location.href).href : undefined });
 }));
 ready.catch(() => { /* each request reports it */ });
-return { ready, pending, post: (message, transfer) => worker.postMessage(message, transfer), close: () => worker?.terminate(),
+return { ready, pending, drafts: new WeakMap(), recentDrafts: [],
+  post: (message, transfer) => worker.postMessage(message, transfer), close: () => worker?.terminate(),
   get failure() { return failure; }, get engineBytes() { return engineBytes; } };
 }
-// One runtime does all of the page's work: the brief, its sources found and read, the book and its previews. Each
-// source once had a reader runtime of its own, two at a time, and the previews another, and every one held its own
-// engine (90 to 230 MB, which none gives back) and its own copy of the page's runtime: 1.2 GB while a book of 120
-// authorities was built. The runtime's own engine, already warm, reads a source in less time than handing it over took.
-let runtime;
-// The stores the page gave its runtime (mount-store), given again to one it starts after.
+// Two runtimes do the page's work. The draft's makes every change the user asks for, the book and its previews; the
+// reading runtime finds the sources and reads them ahead (their pages, their marks, the check of the brief against
+// them), work that holds an engine for seconds at a time: a tab label waited 23 s behind one statute read. What one
+// runtime reads is kept in the page's parse cache, where the other finds it.
+const READING = new Set(["sources", "excerpt-pages", "annotations", "source-read", "discrepancies"]);
+const runtimes = { draft: undefined, reading: undefined };
+// The stores the page gave its runtimes (mount-store), given again to one it starts after.
 const mounts = new Map();
 /** A runtime started after the page gave it stores: given those it had been given by then, as it starts. */
 function withMounts(started) {
@@ -190,13 +193,17 @@ function withMounts(started) {
   started.ready.catch(() => { /* each request reports it */ });
   return started;
 }
-/** The page's runtime, started if it has none: its first, one it gave up while idle, or one that stopped (what that
- *  one read is in the page's store, and the next reads it from there). */
-function mainRuntime() {
-  if (runtime?.failure) { clearTimeout(runtime.idle); runtime.close(); runtime = undefined; }
-  if (!runtime) rested(runtime = withMounts(startRuntime()));
-  return runtime;
+/** The page's runtime for `role`, started if it has none: its first, one it gave up while idle, or one that stopped
+ *  (what that one read is in the page's store, and the next reads it from there). A desktop program's runtime is
+ *  native and does both. */
+function runtimeFor(role = "draft") {
+  if (native) role = "draft";
+  const running = runtimes[role];
+  if (running?.failure) { clearTimeout(running.idle); running.close(); runtimes[role] = undefined; }
+  if (!runtimes[role]) rested(runtimes[role] = withMounts(startRuntime()));
+  return runtimes[role];
 }
+const mainRuntime = () => runtimeFor("draft");
 // A runtime left idle is closed, and its engine's memory with it (124 MB warmed, 230 MB after a book of 120
 // authorities, none of which an engine ever gives back): what it read is in the page's store, and the next reads it
 // from there. It starts from a warmed engine's memory where the page kept one (engine-image-store.mjs), is kept
@@ -208,7 +215,7 @@ function rested(asked) {
   if (native) return;
   asked.idle = setTimeout(() => {
     if (asked.pending.size) return;
-    if (asked === runtime) runtime = undefined;
+    for (const role in runtimes) if (runtimes[role] === asked) runtimes[role] = undefined;
     asked.close();
   }, asked.engineBytes <= RUNTIME_GROWN_BYTES ? RUNTIME_KEPT_MS : IDLE_MS);
 }
@@ -220,9 +227,27 @@ if (!native) {
   for (const type of ["pointerdown", "keydown"]) addEventListener(type, mainRuntime, { capture: true, passive: true });
 }
 
+let nextDraftId = 0;
+function draftPayload(asked, input) {
+  if (!input?.draft || typeof input.draft !== "object") return { payload: input };
+  const existing = asked.drafts.get(input.draft);
+  if (existing) return { payload: { ...input, draft: undefined, draftId: existing }, draft: input.draft, draftId: existing };
+  const draftId = String(++nextDraftId);
+  return { payload: { ...input, draftId }, draft: input.draft, draftId };
+}
+function rememberDraft(asked, draft, draftId) {
+  if (!draft) return;
+  asked.drafts.set(draft, draftId);
+  const index = asked.recentDrafts.indexOf(draft);
+  if (index !== -1) asked.recentDrafts.splice(index, 1);
+  asked.recentDrafts.push(draft);
+  if (asked.recentDrafts.length > 8) asked.drafts.delete(asked.recentDrafts.shift());
+}
+
 /** `operation` asked of the runtime `asked`. */
 function ask(asked, operation, input, { signal, progress, quoteProgress, sourceProgress } = {}) {
   const { post, pending } = asked;
+  const { payload, draft, draftId } = draftPayload(asked, input);
   const id = ++nextId;
   let built;
   if (operation === "build") holdBackground(new Promise(resolve => { built = resolve; }));
@@ -230,10 +255,11 @@ function ask(asked, operation, input, { signal, progress, quoteProgress, sourceP
     const finish = () => { pending.delete(id); signal?.removeEventListener("abort", onAbort); built?.(); };
     const onAbort = () => { post({ type: "abort", id }); finish(); reject(new DOMException("The operation was aborted.", "AbortError")); };
     pending.set(id, { progress, quoteProgress, sourceProgress,
-      resolve: result => { finish(); resolve(result); }, fail: error => { finish(); reject(error); } });
+      resolve: result => { finish(); rememberDraft(asked, draft, draftId); resolve(result); },
+      fail: error => { finish(); reject(error); } });
     signal?.addEventListener("abort", onAbort, { once: true });
     try {
-      post({ type: "operation", id, operation, input }, (input.files ?? []).map(file => file.bytes.buffer));
+      post({ type: "operation", id, operation, input: payload }, (payload.files ?? []).map(file => file.bytes.buffer));
     } catch (error) { pending.get(id)?.fail(error); }
   });
 }
@@ -241,15 +267,27 @@ function ask(asked, operation, input, { signal, progress, quoteProgress, sourceP
 globalThis.AUTHORITIES_OPERATIONS = async (operation, input, options = {}) => {
   const { signal } = options;
   signal?.throwIfAborted();
-  const asked = mainRuntime();
-  // A store is the runtime's now, and a later runtime's as it starts (withMounts).
-  if (operation === "mount-store" && !native) mounts.set(input.store, input);
+  const asked = runtimeFor(READING.has(operation) ? "reading" : "draft");
+  // A store is every running runtime's now, and a later runtime's as it starts (withMounts).
+  if (operation === "mount-store" && !native) {
+    mounts.set(input.store, input);
+    for (const other of Object.values(runtimes)) if (other && other !== asked)
+      void other.ready.then(() => ask(other, operation, input)).catch(() => { /* its next request reports it */ });
+  }
   clearTimeout(asked.idle);
   try {
     await asked.ready;
     signal?.throwIfAborted();
     if (asked.failure) throw asked.failure;
-    return await ask(asked, operation, input, options);
+    try { return await ask(asked, operation, input, options); }
+    catch (error) {
+      if (error?.code === "DRAFT_NOT_RESIDENT" && input?.draft &&
+          !(input.files?.some(file => file.bytes.buffer.byteLength === 0))) {
+        asked.drafts.delete(input.draft);
+        return await ask(asked, operation, input, options);
+      }
+      throw error;
+    }
   } finally { rested(asked); }
 };
 

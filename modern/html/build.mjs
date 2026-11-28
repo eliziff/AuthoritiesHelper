@@ -153,7 +153,7 @@ export function withoutGrammarNotes(engine) {
  *  `pdfs: false`: a page that reads no PDFs (Authority Linker) carries no recognizer, PDF worker, decoders or fonts.
  *  `nativeRuntime`: the page of a desktop program that runs the runtime itself (../webview/native-runtime.mjs): it
  *  carries neither the runtime nor its engine. */
-export async function buildAuthoritiesHtml(output, { release = false, app, asset } = {}) {
+export async function buildAuthoritiesHtml(output, { release = false, doc = false, app, asset } = {}) {
   const native = !!app?.nativeRuntime, pdfs = app?.pdfs !== false;
   // A dev page takes the engine built last, fast to compile; a release page only the optimized one,
   // and never one older than the engine's latest changes. A page that reads no PDFs takes the Word-only engine.
@@ -217,7 +217,7 @@ export async function buildAuthoritiesHtml(output, { release = false, app, asset
   const packed = native ? [] : Object.keys(ocr).filter(name => Buffer.from(ocr[name], 'base64').length > 1024);
   for (const name of packed) ocr[name] = gzip(Buffer.from(ocr[name], "base64"));
   const docPackPath = path.join(repo, "legal-pdf-parser/runtime/doc/doc.safetensors");
-  const docBytes = pdfs && !native && existsSync(docPackPath) ? readFileSync(docPackPath) : null;
+  const docBytes = doc && pdfs && !native && existsSync(docPackPath) ? readFileSync(docPackPath) : null;
   const payload = {
     // The engine's id names the warmed memory a browser keeps of it (engine-image-store.mjs): the engine's bytes and
     // the runtime's, whose host that memory was taken under.
@@ -261,6 +261,8 @@ export async function buildAuthoritiesHtml(output, { release = false, app, asset
 if (process.argv[1] && pathToFileURL(process.argv[1]).href === import.meta.url) {
   const target = process.argv.slice(2).find((value) => !value.startsWith("--"));
   const output = path.resolve(target ?? path.join(here, "../out/Authorities.html"));
-  const { bytes } = await buildAuthoritiesHtml(output, { release: process.argv.includes("--release") });
+  const { bytes } = await buildAuthoritiesHtml(output, {
+    release: process.argv.includes("--release"), doc: process.argv.includes("--doc"),
+  });
   console.log(`Built ${output} (${bytes} bytes)`);
 }

@@ -11,9 +11,9 @@ const flags = process.argv.slice(2);
 // engine of a page that reads no PDFs (Authority Linker). --lite: the PDF engine without the local stores (no SQLite).
 // A variant is the engine crate's own features alone (native/legal-structure-node/Cargo.toml), so every crate below
 // builds one way for all of them. Each restricted build lives beside the full engine under its own name.
-const lite = flags.includes("--lite"), release = flags.includes("--release"), word = flags.includes("--word");
-if (flags.some(flag => !["--lite", "--release", "--word"].includes(flag)) || lite && word)
-  throw new Error("Use build-engine.mjs [--lite | --word] [--release]; Cargo overrides are not accepted");
+const lite = flags.includes("--lite"), release = flags.includes("--release"), word = flags.includes("--word"), doc = flags.includes("--doc");
+if (flags.some(flag => !["--lite", "--release", "--word", "--doc"].includes(flag)) || lite && word || doc && word)
+  throw new Error("Use build-engine.mjs [--lite | --word] [--doc] [--release]; Cargo overrides are not accepted");
 const profile = release ? "page" : "iterate";
 // The Beaver checkout being built: the one a build names (BEAVER_CHECKOUT; a worktree reaches this folder by a link),
 // else the one holding this folder.
@@ -36,7 +36,7 @@ const run = (command, args, options) => new Promise((resolve, reject) => {
 });
 await run("cargo", ["rustc", "--locked", "--offline", "--profile", profile, "--lib", "--crate-type", "cdylib",
   // A page's engine: the full one (Authorities, ALR) reads no workbook, slide or email (the addon's `formats`).
-  "--no-default-features", "--features", word ? "docx,binding-types" : lite ? "legalpdf,binding-types" : "legalpdf,stores,alr,binding-types",
+  "--no-default-features", "--features", `${word ? "docx,binding-types" : lite ? "legalpdf,binding-types" : "legalpdf,stores,alr,binding-types"}${doc ? ",doc" : ""}`,
   "--target", target, "--manifest-path", manifest], { cwd: repo, env });
 const built = path.join(targetDir, target, profile, "legal_structure_node.wasm");
 // A shipped engine is read from the release folder, under its variant's name; binaryen's optimizer no longer runs over

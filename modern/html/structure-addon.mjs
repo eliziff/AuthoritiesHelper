@@ -3,14 +3,13 @@
 import { structureEngineAddon } from "../../../shared/structure-engine.mjs";
 
 /**
- * @param {{ instantiate: () => { instance: WebAssembly.Instance, panic: () => string, close?: () => void }, prepare?: () => Promise<void> }} host
- *   a WASI-initialized engine; a main-thread host prepares large instances asynchronously
+ * @param {{ instantiate: () => { instance: WebAssembly.Instance, panic: () => string, close?: () => void } }} host
+ *   a WASI-initialized engine
  * @param {(bytes: Uint8Array) => Uint8Array} toBuffer wraps result bytes as the host's Buffer
  * @param recognizePdf the host's recognizer of scanned pages
- * @param {{ parser?: object, cache?: object }} [pdfs] how the host reads PDFs (shared/structure-engine.mjs): a `parser`
- *   prepares them elsewhere, writing the parse cache where this engine reads it; a `cache` keeps what this engine parses
+ * @param {{ cache?: object }} [pdfs] where the host keeps what this engine parses (shared/structure-engine.mjs)
  */
-export function createStructureAddon({ instantiate, prepare }, toBuffer, recognizePdf, { parser, cache } = {}) {
+export function createStructureAddon({ instantiate }, toBuffer, recognizePdf, { cache } = {}) {
   // A Rust panic traps the instance and leaves its memory unusable; the next call starts a new one.
   let engine = null;
   const call = (request) => {
@@ -25,7 +24,6 @@ export function createStructureAddon({ instantiate, prepare }, toBuffer, recogni
     return reply;
   };
   return structureEngineAddon({
-    prepare,
     call,
     // A call made off its caller's turn waits on no request the engine sends, where its host can make it so (wasi.mjs
     // `pass`): each request is begun, and the call made again when its reply is in, so several lookups are out at once
@@ -46,5 +44,5 @@ export function createStructureAddon({ instantiate, prepare }, toBuffer, recogni
       dropped?.close?.();
       return dropped?.panic() ?? "";
     },
-  }, { toBuffer, recognizePdf, parser, cache });
+  }, { toBuffer, recognizePdf, cache });
 }

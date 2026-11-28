@@ -96,7 +96,12 @@ async function warmEngine() {
   }
 }
 let operations;
-const active = new Map();
+const active = new Map(), residentDrafts = new Map();
+function keepResidentDraft(draftId, draft) {
+  residentDrafts.delete(draftId);
+  residentDrafts.set(draftId, draft);
+  if (residentDrafts.size > 16) residentDrafts.delete(residentDrafts.keys().next().value);
+}
 async function handle({ id, operation, input }) {
   warming.abort();
   touched = true;
@@ -104,23 +109,33 @@ async function handle({ id, operation, input }) {
   active.set(id, controller);
   try {
     controller.signal.throwIfAborted();
-    const result = await operations[operation](input, { signal: controller.signal,
+    let effectiveInput = input;
+    if (input?.draftId !== undefined) {
+      if (input.draft === undefined) {
+        const cached = residentDrafts.get(input.draftId);
+        if (!cached) throw Object.assign(new ApplicationError(409, "Authorities draft is not resident"), { code: "DRAFT_NOT_RESIDENT" });
+        keepResidentDraft(input.draftId, cached);
+        effectiveInput = { ...input, draft: cached };
+      } else if (typeof input.draft === "object" && input.draft !== null) {
+        keepResidentDraft(input.draftId, input.draft);
+      }
+    }
+    const result = await operations[operation](effectiveInput, { signal: controller.signal,
       progress: message => self.postMessage({ type: "progress", id, message }),
       quoteProgress: value => self.postMessage({ type: "quote-progress", id, value }),
       sourceProgress: value => self.postMessage({ type: "source-progress", id, value }) });
     controller.signal.throwIfAborted();
     // Each result owns its outgoing copies; moving them cannot detach cached native buffers.
-    const outgoing = { ...result, files: result.files?.map(file => ({ ...file, bytes: Uint8Array.from(file.bytes) })),
-      attachments: result.attachments?.map(file => ({ ...file, bytes: Uint8Array.from(file.bytes) })) };
+    const outgoing = { ...result, files: result.files?.map(file => ({ ...file, bytes: Uint8Array.from(file.bytes) })) };
     // With how large its engine's memory has grown, which never shrinks: the page replaces a runtime left idle and grown.
     self.postMessage({ type: "result", id, result: outgoing, engineBytes: structureNative().memoryBytes?.() ?? 0 },
-      [...outgoing.files ?? [], ...outgoing.attachments ?? []].map(file => file.bytes.buffer));
+      (outgoing.files ?? []).map(file => file.bytes.buffer));
   } catch (error) {
     if (!controller.signal.aborted) {
       const status = error instanceof ApplicationError ? error.status : 500;
       if (status === 500) console.error(error);
-      self.postMessage({ type: "error", id, status, message: status === 500
-        ? "Authorities could not complete that operation" : error.message });
+      self.postMessage({ type: "error", id, status, ...(error?.code ? { code: error.code } : {}),
+        message: status === 500 ? "Authorities could not complete that operation" : error.message });
     }
   } finally { active.delete(id); }
 }
