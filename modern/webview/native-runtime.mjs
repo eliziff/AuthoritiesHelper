@@ -11,7 +11,7 @@
 // (`local`). Bundle with runtime-plugin.mjs.
 import { AsyncLocalStorage } from "node:async_hooks";
 import { ApplicationError } from "../../../backend/src/lib/applicationError";
-import { authoritySourceServices } from "../../../backend/src/lib/authoritiesSourceResolution";
+import { authoritySourceServices } from "../../../backend/src/lib/authoritiesSources";
 import { reachForeignCaseHosts } from "../../../backend/src/lib/legalSources";
 import { decodeFrame, encodeFrame } from "../html/runtime-frames.mjs";
 import { keptPdf, pageAnswered, usePage } from "../html/source-pdf-cache.mjs";

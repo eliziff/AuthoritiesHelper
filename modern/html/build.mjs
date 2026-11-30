@@ -74,10 +74,15 @@ async function buildFrontend(release, entry, store, native) {
         if (entry && importer && /^[@\w]/u.test(source) && !source.startsWith('@/') &&
             (!path.resolve(importer).startsWith(repo) || path.resolve(importer).startsWith(path.dirname(entry))))
           return this.resolve(source, path.join(frontend, 'src/authoritiesMain.tsx'), { skipSelf: true });
-        if(source === './standalonePdfText' && !native) return path.join(here,'standalone-pdf-text.mjs');
-        // The viewer's PDF.js worker comes from the page bridge, gzipped, not inlined as a data: URL.
-        if(source === './pdfWorkerUrl') return path.join(here,'standalone-pdf-worker.mjs');
-        if(source === './pdfDecoders') return path.join(here,'standalone-pdf-decoders.mjs');
+        if (source === './standalonePdfText' && !native) return '\0standalone-pdf-text';
+        // The viewer's PDF.js worker and image decoders come from the page bridge, gzipped, not inlined as data: URLs.
+        if (source === './pdfWorkerUrl') return '\0standalone-pdf-worker';
+        if (source === './pdfDecoders') return '\0standalone-pdf-decoders';
+      },
+      load(id) {
+        if (id === '\0standalone-pdf-text') return 'export const prepareSourceText = (...a) => globalThis.AUTHORITIES_PDF_TEXT.prepare(...a);\nexport const readSourceText = (...a) => globalThis.AUTHORITIES_PDF_TEXT.read(...a);\nexport const recognitionWaiting = (...a) => globalThis.AUTHORITIES_PDF_TEXT.waiting(...a);';
+        if (id === '\0standalone-pdf-worker') return 'export const pdfWorkerUrl = () => globalThis.AUTHORITIES_PDF_WORKER_URL();';
+        if (id === '\0standalone-pdf-decoders') return 'export const pdfDecoders = () => globalThis.AUTHORITIES_PDF_DECODERS();';
       }}],
     build: { ...loaded.config.build, outDir, emptyOutDir: true, modulePreload: false,
       cssCodeSplit: false, assetsInlineLimit: () => true,
@@ -172,14 +177,15 @@ export async function buildAuthoritiesHtml(output, { release = false, doc = fals
     path.join(here, "../scripts/authorities-package/bundle.mjs")];
   const viteEnvironment = JSON.stringify(Object.entries(process.env)
     .filter(([name]) => name.startsWith("VITE_") || ['NODE_ENV', 'BEAVER_API_ORIGIN'].includes(name)).sort());
+  const localStores = app?.localStores !== false;
   const [runtime, { html, script, css }, assets, rasterWorker] = await Promise.all([
     // An app's runtime is its own checkout's: two copies of one app (a checkout and a packaging copy) share a name.
     native ? { modules: 0 } : cached(cacheDir, app ? `runtime-${app.name}` : "runtime",
-      [app?.entry, app?.localStores && "local-stores", app?.ukCaseLaw && "uk-case-law", app?.network === false && "no-network",
-        app?.workExtents === false && "no-work-extents", app?.citedCases]
+      [app?.entry, localStores && "local-stores", app?.ukCaseLaw && "uk-case-law", app?.network === false && "no-network",
+        app?.citedCases]
         .filter(Boolean).join(" "), async () => {
-      const { code, inputs } = await bundleRuntime({ plugins: app?.runtimePlugins ?? [], localStores: !!app?.localStores,
-        ukCaseLaw: !!app?.ukCaseLaw, network: app?.network !== false, workExtents: app?.workExtents !== false,
+      const { code, inputs } = await bundleRuntime({ plugins: app?.runtimePlugins ?? [], localStores,
+        ukCaseLaw: !!app?.ukCaseLaw, network: app?.network !== false,
         citedCases: app?.citedCases ?? "resolve" });
       const files = bundledFiles(inputs, backend);
       // A contract's TypeScript source, once written, replaces the JavaScript the runtime bundled.
@@ -221,11 +227,8 @@ export async function buildAuthoritiesHtml(output, { release = false, doc = fals
   const docPackPath = path.join(repo, "legal-pdf-parser/runtime/doc/doc.safetensors");
   const docBytes = doc && pdfs && !native && existsSync(docPackPath) ? readFileSync(docPackPath) : null;
   const payload = {
-    // The engine's id names the warmed memory a browser keeps of it (engine-image-store.mjs): the engine's bytes and
-    // the runtime's, whose host that memory was taken under.
     ...!native && { runtime: gzip(Buffer.from(runtime.code)), engine: gzip(engine),
-      ...docBytes && { doc: gzip(docBytes) },
-      engineId: sha256(Buffer.concat([engine, Buffer.from(runtime.code), ...docBytes ? [docBytes] : []])).slice(0, 32) }, ocr: { ...ocr, gzip: packed },
+      ...docBytes && { doc: gzip(docBytes) } }, ocr: { ...ocr, gzip: packed },
     ...pdfs ? {
       viewerPdfWorker: gzip(pdfWorker),
       pdfDecoders: Object.fromEntries(["jbig2.wasm", "openjpeg.wasm", "qcms_bg.wasm"]
@@ -253,6 +256,7 @@ export async function buildAuthoritiesHtml(output, { release = false, doc = fals
   assert(!/\b(?:src|href)="\/(?:assets|src)\//u.test(page), "Authorities.html still references a build file");
   // The hosts the runtime reaches (undici.mjs), unless the app names its own.
   const connectSources = app?.connectSources ?? ["https://api.a2aj.ca", "https://laws-lois.justice.gc.ca",
+    ...localStores && app?.network !== false ? ["https://huggingface.co", "https://*.hf.co", "https://*.huggingface.co"] : [],
     ...app?.ukCaseLaw ? ["https://caselaw.nationalarchives.gov.uk", "https://www.gov.uk", "https://www.courtlistener.com"] : [], new URL(DEFAULT_SERVICE_URL).origin];
   const secured = withContentSecurityPolicy(page, connectSources);
   mkdirSync(path.dirname(output), { recursive: true });

@@ -48,14 +48,48 @@ export async function prepareBrowserOcr() {
   await browserOcrAssets();
 }
 
+async function packNativeWeights(wasmBytes, fnName, srcBytes) {
+  const { instance } = await WebAssembly.instantiate(wasmBytes, {});
+  const { memory, alloc, dealloc } = instance.exports;
+  const packFn = instance.exports[fnName];
+  if (typeof packFn !== 'function') return srcBytes;
+  const inPtr = alloc(srcBytes.length);
+  new Uint8Array(memory.buffer, inPtr, srcBytes.length).set(srcBytes);
+  const lenPtr = alloc(4);
+  const outPtr = packFn(inPtr, srcBytes.length, lenPtr);
+  dealloc(inPtr, srcBytes.length);
+  if (!outPtr) {
+    dealloc(lenPtr, 4);
+    throw new Error(`Failed to pack native weights via ${fnName}`);
+  }
+  const outLen = new Uint32Array(memory.buffer, lenPtr, 1)[0];
+  dealloc(lenPtr, 4);
+  const packed = Buffer.from(new Uint8Array(memory.buffer, outPtr, outLen));
+  dealloc(outPtr, outLen);
+  return packed;
+}
+
 export async function browserOcrAssets() {
   const manifest = JSON.parse(await fs.readFile(path.join(runtime, files.packageNotice), 'utf8'));
-  return Object.fromEntries(await Promise.all(Object.entries(files).map(async ([name, file]) => {
+  const hasNative = !!manifest.assets?.[files.indraNativeWasm];
+  const gpuModelPaths = new Set(Object.values(manifest.models || {}).map(pack => pack?.gpu?.path).filter(Boolean));
+  const entries = Object.entries(files).filter(([name, file]) =>
+    !hasNative || (!['ortMjs', 'ortWasm', 'gpuMjs', 'gpuWasm'].includes(name) && !gpuModelPaths.has(file)));
+  const rawEntries = await Promise.all(entries.map(async ([name, file]) => {
     const bytes = await fs.readFile(path.join(runtime, file)), expected = manifest.assets[file];
     if (name !== 'packageNotice' && (!expected || bytes.length !== expected.bytes ||
         crypto.createHash('sha256').update(bytes).digest('hex') !== expected.sha256))
       throw new Error(`Packaged OCR asset does not match its manifest: ${file}`);
-    return [name, bytes.toString('base64')];
+    return [name, file, bytes];
+  }));
+  const wasmBytes = hasNative ? rawEntries.find(([name]) => name === 'indraNativeWasm')?.[2] : null;
+  const cpuModelPaths = new Set(Object.values(manifest.models || {}).map(pack => pack?.cpu?.path).filter(Boolean));
+  const detectorPath = manifest.detector?.path;
+  return Object.fromEntries(await Promise.all(rawEntries.map(async ([name, file, bytes]) => {
+    let payload = bytes;
+    if (wasmBytes && cpuModelPaths.has(file)) payload = await packNativeWeights(wasmBytes, 'indra_pack', bytes);
+    else if (wasmBytes && file === detectorPath) payload = await packNativeWeights(wasmBytes, 'detector_pack', bytes);
+    return [name, payload.toString('base64')];
   })));
 }
 /** Names this recognizer, so text recognized by another build is not reused. */

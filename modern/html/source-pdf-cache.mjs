@@ -3,6 +3,7 @@
 // hash and answers by URL until they expire, so a later import or visit does not fetch them
 // again; this Worker's memory holds them only for one visit.
 import { hasPdfEndMarker } from "../../../shared/pdf-integrity.mjs";
+import { sha256 } from "./sha256.mjs";
 
 const waiting = new Map();
 let next = 0;
@@ -32,9 +33,7 @@ export function keepAnswer(url, body, expires) {
 }
 
 /** Asks the page to keep a whole PDF: one that starts as a PDF and ends with its end marker. */
-export async function keepPdf(url, bytes) {
+export function keepPdf(url, bytes) {
   if (new TextDecoder().decode(bytes.subarray(0, 5)) !== "%PDF-" || !hasPdfEndMarker(bytes)) return;
-  const digest = new Uint8Array(await crypto.subtle.digest("SHA-256", bytes));
-  post({ type: "source-pdf-fetched", url,
-    sha256: [...digest].map((byte) => byte.toString(16).padStart(2, "0")).join("") });
+  post({ type: "source-pdf-fetched", url, sha256: sha256(bytes) });
 }

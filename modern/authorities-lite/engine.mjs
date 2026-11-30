@@ -1,9 +1,9 @@
 // The same native engine and transport as full Authorities; Lite calls only the products it needs.
-import fs from '../html/node/fs.mjs';
+import fs from '../html/wasi-fs.mjs';
 import { createWasi } from '../html/wasi.mjs';
 import { createStructureAddon } from '../html/structure-addon.mjs';
 
-export async function createEngine(bytes, recognizePdf, createParser) {
+export async function createEngine(bytes, recognizePdf) {
   const module = await WebAssembly.compile(bytes);
   let current, starting;
   async function ready() {
@@ -20,7 +20,7 @@ export async function createEngine(bytes, recognizePdf, createParser) {
   }
   await ready();
   return Object.assign(createStructureAddon({ instantiate: () => current, prepare: ready },
-    bytes => bytes, recognizePdf, { parser: createParser?.(module) }), { ready });
+    bytes => bytes, recognizePdf), { ready });
 }
 
 export function extractCitations(engine, text) {

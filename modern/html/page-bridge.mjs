@@ -1,8 +1,7 @@
-import { inflateAsset } from "../browser-ocr/packed-asset.mjs";
+import { decodeBase122, inflateAsset } from "../browser-ocr/packed-asset.mjs";
 import { holdBackground, recognizePdf, readRecognizedText, recognitionWaiting } from './recognize-pdf.mjs';
-import { readParseCache, writeParseCache } from './parse-cache-store.mjs';
+import { readA2AJStore, writeA2AJStore, writeA2AJLocalOnly } from './a2aj-idb-store.mjs';
 import { decodeFrame, encodeFrame } from './runtime-frames.mjs';import { lazy, spent } from './payload-blocks.mjs';
-import { readEngineImage, writeEngineImage } from './engine-image-store.mjs';
 // Runs before the Authorities workspace in the self-contained HTML. It starts the
 // runtime Worker, supplies the direct Authorities operation client and serves
 // PDF.js standard fonts. External requests still go to the network.
@@ -27,25 +26,73 @@ if (!native) globalThis.AUTHORITIES_PDF_TEXT = {
   },
 };
 const inflate = inflateAsset;
-// An asset the page uses once: its base64 is decoded as the inflating starts, and dropped.
+// An asset the page uses once: its encoded text is read as the inflating starts, and dropped.
 const inflateOnce = (packed) => { const inflated = inflate(packed); spent(packed); return inflated; };
-// The viewer's PDF.js worker, inflated once when PDF.js first asks, as a data: URL: a module worker
+const UNPACK_SRC = `(${((decode) => {
+  onmessage = async ({ data: { id, text, compile, mime } }) => {
+    try {
+      const raw = text.startsWith("~") ? decode(text) : Uint8Array.fromBase64
+        ? Uint8Array.fromBase64(text) : Uint8Array.from(atob(text), (c) => c.charCodeAt(0));
+      const stream = new Blob([raw]).stream().pipeThrough(new DecompressionStream("gzip"));
+      if (compile) {
+        const module = await WebAssembly.compileStreaming(new Response(stream, { headers: { "Content-Type": "application/wasm" } }));
+        postMessage({ id, module });
+      } else {
+        const buf = await new Response(stream).arrayBuffer();
+        if (mime) postMessage({ id, dataUrl: new FileReaderSync().readAsDataURL(new Blob([buf], { type: mime })) });
+        else postMessage({ id, buf }, [buf]);
+      }
+    } catch (e) { postMessage({ id, error: e?.message ?? String(e) }); }
+  };
+}).toString()})(${decodeBase122.toString()});`;
+let unpacker = null, unpackIdle;
+const unpackOffMain = (packed, compile = false, mime = null) => {
+  if (typeof packed !== "string") {
+    const response = inflateOnce(packed);
+    if (compile)
+      return response.then((r) => WebAssembly.compileStreaming(new Response(r.body, { headers: { "Content-Type": "application/wasm" } })));
+    return response.then((r) => r.arrayBuffer()).then((buf) => !mime ? buf : new Promise((resolve, reject) => {
+      const reader = new FileReader();
+      reader.onload = () => resolve(reader.result); reader.onerror = () => reject(reader.error);
+      reader.readAsDataURL(new Blob([buf], { type: mime }));
+    }));
+  }
+  if (!unpacker) {
+    const url = URL.createObjectURL(new Blob([UNPACK_SRC], { type: "text/javascript" }));
+    const worker = new Worker(url, { name: "authorities-unpack" });
+    URL.revokeObjectURL(url);
+    const waiting = new Map();
+    let seq = 0;
+    worker.onmessage = ({ data }) => {
+      const slot = waiting.get(data.id);
+      if (!slot) return;
+      waiting.delete(data.id);
+      if (data.error) slot.reject(new Error(data.error)); else slot.resolve(data.dataUrl ?? data.module ?? data.buf);
+      if (!waiting.size) unpackIdle = setTimeout(() => { if (!waiting.size && unpacker === entry) { worker.terminate(); unpacker = null; } }, 200);
+    };
+    worker.onerror = (e) => { for (const slot of waiting.values()) slot.reject(new Error(e.message)); waiting.clear(); unpacker = null; };
+    const entry = { worker, waiting, next: () => ++seq };
+    unpacker = entry;
+  }
+  clearTimeout(unpackIdle);
+  const entry = unpacker, id = entry.next();
+  return new Promise((resolve, reject) => {
+    entry.waiting.set(id, { resolve, reject });
+    entry.worker.postMessage({ id, text: packed, compile, mime });
+    spent(packed);
+  });
+};
+const unpackAsset = (packed, compile = false, mime = null) => unpackOffMain(
+  typeof packed === "string" ? packed : { url: new URL(packed.url, location.href).href }, compile, mime);
+globalThis.AUTHORITIES_UNPACK = (packed, mime) => unpackAsset(packed, false, mime);
+// The viewer's PDF.js worker, inflated off the main thread once when PDF.js first asks, as a data: URL: a module worker
 // started from a file:// page cannot load a blob:null one.
 let viewerWorker;
-globalThis.AUTHORITIES_PDF_WORKER_URL = () => viewerWorker ??= parsed.then(() => inflate(payload.viewerPdfWorker)).then(response => response.blob())
-  .then((blob) => new Promise((resolve, reject) => {
-    const reader = new FileReader();
-    reader.onload = () => resolve(reader.result); reader.onerror = () => reject(reader.error);
-    reader.readAsDataURL(new Blob([blob], { type: "text/javascript" }));
-  }));
+globalThis.AUTHORITIES_PDF_WORKER_URL = () => viewerWorker ??= parsed.then(() => unpackAsset(payload.viewerPdfWorker, false, "text/javascript"));
 // PDF.js's image decoders, by file name, as data: URLs for the viewer and the recognizer alike.
 let decoders;
 globalThis.AUTHORITIES_PDF_DECODERS = () => decoders ??= parsed.then(() => Promise.all(Object.entries(payload.pdfDecoders)
-  .map(async ([name, packed]) => [name, await new Promise((resolve, reject) => {
-    const reader = new FileReader();
-    reader.onload = () => resolve(reader.result); reader.onerror = () => reject(reader.error);
-    inflate(packed).then(response => response.blob()).then((blob) => reader.readAsDataURL(new Blob([blob], { type: "application/wasm" })), reject);
-  })]))).then(Object.fromEntries);
+  .map(async ([name, packed]) => [name, await unpackAsset(packed, false, "application/wasm")]))).then(Object.fromEntries);
 
 let nextId = 0;
 // A desktop program runs the runtime itself, natively, and names where the page reaches it
@@ -54,13 +101,9 @@ let nextId = 0;
 let runtimeCode;
 // The engine, compiled once as it streams in, for every runtime the page starts: a compiled module is shared, not copied.
 let engineModule, docAsset;
-const compiledEngine = () => engineModule ??= parsed.then(() => payload.engine).then((engine) => inflateOnce(
-  typeof engine === "string" ? engine : { url: new URL(engine.url, location.href).href })).then((response) =>
-  WebAssembly.compileStreaming(new Response(response.body, { headers: { "Content-Type": "application/wasm" } })));
+const compiledEngine = () => engineModule ??= parsed.then(() => payload.engine).then((engine) => unpackAsset(engine, true));
 const preparedDoc = () => docAsset ??= parsed.then(() => payload.doc).then((doc) => doc
-  ? inflateOnce(typeof doc === "string" ? doc : { url: new URL(doc.url, location.href).href })
-      .then((response) => response.arrayBuffer()).then((buffer) => new Uint8Array(buffer))
-  : null);
+  ? unpackAsset(doc).then((buffer) => new Uint8Array(buffer)) : null);
 
 /** The program's runtime as a Worker is spoken to: messages go in POST bodies, in order, and come back from a
  *  request the program holds until it has some. Bytes travel as bytes (runtime-frames.mjs). */
@@ -99,11 +142,11 @@ function nativeChannel(base) {
 /** The runtime Worker, with what it was asked and why it stopped. */
 function startRuntime() {
 const pending = new Map(), recognition = new Map();
-let worker, failure = null, engineBytes = 0;
-// The draft's runtime starts from a warmed engine's memory where the page kept one (engine-image-store.mjs).
-const ready = (native ? Promise.resolve([null, null, null, null]) : Promise.all([runtimeCode ??= parsed.then(() => inflateOnce(payload.runtime))
-  .then(response => response.blob()), compiledEngine(), readEngineImage(payload.engineId), preparedDoc()]))
-  .then(([code, module, image, doc]) => new Promise((resolve, reject) => {
+let worker, failure = null;
+const ready = (native ? Promise.resolve([null, null, null])
+  : Promise.all([runtimeCode ??= parsed.then(() => inflateOnce(payload.runtime)).then((response) => response.blob()),
+    compiledEngine(), preparedDoc()]))
+  .then(([code, module, doc]) => new Promise((resolve, reject) => {
   const workerUrl = code && URL.createObjectURL(new Blob([code], { type: "text/javascript" }));
   worker = native ? nativeChannel(native) : new Worker(workerUrl, { name: "authorities-runtime" });
   const stop = (message) => {
@@ -118,8 +161,6 @@ const ready = (native ? Promise.resolve([null, null, null, null]) : Promise.all(
   worker.onerror = (event) => stop(event.message);
   worker.onmessage = ({ data }) => {
     if (data.type === "cancel-recognition") { recognition.get(data.id)?.abort(); return; }
-    // A runtime's engine, warmed and not yet used, kept for the runtimes started after it; or one it could not start from, dropped.
-    if (data.type === "engine-image") { void writeEngineImage(payload.engineId, data.memory); return; }
     if (data.type === "recognize") {
       const controller = new AbortController(); recognition.set(data.id, controller);
       recognizePdf(data.bytes, data.sourceSha256, data.pages, controller.signal,
@@ -134,11 +175,16 @@ const ready = (native ? Promise.resolve([null, null, null, null]) : Promise.all(
         worker.postMessage({ type: "source-pdf", id: data.id, bytes: bytes ?? null }, bytes ? [bytes.buffer] : []));
       return;
     }
-    // The engine's parse cache, kept by source hash for later visits.
-    if (data.type === "parse-cache") {
-      if (data.op === "put") { writeParseCache(data.sha256, data.files); return; }
-      readParseCache(data.sha256).then((files) => worker.postMessage({ type: "parse-cache", id: data.id, files },
-        (files ?? []).map(([, content]) => content.buffer)));
+    // Local A2AJ SQLite Blob + offline preference in IndexedDB (works on file://).
+    if (data.type === "a2aj-idb") {
+      const done = data.op === "read" ? readA2AJStore()
+        : data.op === "write" ? writeA2AJStore(data.blob, data.localOnly)
+        : data.op === "local-only" ? writeA2AJLocalOnly(data.localOnly)
+        : Promise.reject(new Error(`Unknown a2aj-idb op: ${data.op}`));
+      done.then(
+        (result) => worker.postMessage({ type: "a2aj-idb", id: data.id, result }),
+        (error) => worker.postMessage({ type: "a2aj-idb", id: data.id, error: error instanceof Error ? error.message : String(error) }),
+      );
       return;
     }
     if (data.type === "source-pdf-fetched") {
@@ -157,7 +203,6 @@ const ready = (native ? Promise.resolve([null, null, null, null]) : Promise.all(
     }
     if (data.type === "ready") { if (workerUrl) URL.revokeObjectURL(workerUrl); return resolve(); }
     if (data.type === "failed") return stop(data.message);
-    if (data.type === "result") engineBytes = data.engineBytes ?? engineBytes;
     const request = pending.get(data.id);
     if (!request) return;
     if (data.type === "progress") request.progress?.(data.message);
@@ -168,64 +213,33 @@ const ready = (native ? Promise.resolve([null, null, null, null]) : Promise.all(
       ...(data.code ? { code: data.code } : {}) }));
   };
   // The runtime warms its engine before its first document (runtime-worker.mjs).
-  worker.postMessage(native ? { type: "init" } : { type: "init", warm: true, module, engineId: payload.engineId, image, doc,
+  worker.postMessage(native ? { type: "init" } : { type: "init", warm: true, module, doc,
     providerServiceUrl: globalThis.ALR_PROVIDER_SERVICE_URL
     ? new URL(globalThis.ALR_PROVIDER_SERVICE_URL, location.href).href : undefined,
     pdfServiceUrl: globalThis.ALR_PDF_SERVICE_URL ? new URL(globalThis.ALR_PDF_SERVICE_URL, location.href).href : undefined });
+  runtimeCode = null; engineModule = null; docAsset = null;
 }));
 ready.catch(() => { /* each request reports it */ });
 return { ready, pending, drafts: new WeakMap(), recentDrafts: [],
   post: (message, transfer) => worker.postMessage(message, transfer), close: () => worker?.terminate(),
-  get failure() { return failure; }, get engineBytes() { return engineBytes; } };
+  get failure() { return failure; } };
 }
-// Two runtimes do the page's work. The draft's makes every change the user asks for, the book and its previews; the
-// reading runtime finds the sources and reads them ahead (their pages, their marks, the check of the brief against
-// them), work that holds an engine for seconds at a time: a tab label waited 23 s behind one statute read. What one
-// runtime reads is kept in the page's parse cache, where the other finds it.
-const READING = new Set(["sources", "excerpt-pages", "annotations", "source-read", "discrepancies"]);
-const runtimes = { draft: undefined, reading: undefined };
-// The stores the page gave its runtimes (mount-store), given again to one it starts after.
+// One persistent runtime handles the page's work (restarted only after a crash/failure).
+let runtime;
 const mounts = new Map();
-/** A runtime started after the page gave it stores: given those it had been given by then, as it starts. */
 function withMounts(started) {
   const ready = started.ready, given = [...mounts.values()];
+  if (!given.length) return started;
   started.ready = ready.then(() => Promise.all(given.map((input) => ask(started, "mount-store", input))));
   started.ready.catch(() => { /* each request reports it */ });
   return started;
 }
-/** The page's runtime for `role`, started if it has none: its first, one it gave up while idle, or one that stopped
- *  (what that one read is in the page's store, and the next reads it from there). A desktop program's runtime is
- *  native and does both. */
-function runtimeFor(role = "draft") {
-  if (native) role = "draft";
-  const running = runtimes[role];
-  if (running?.failure) { clearTimeout(running.idle); running.close(); runtimes[role] = undefined; }
-  if (!runtimes[role]) rested(runtimes[role] = withMounts(startRuntime()));
-  return runtimes[role];
-}
-const mainRuntime = () => runtimeFor("draft");
-// A runtime left idle is closed, and its engine's memory with it (124 MB warmed, 230 MB after a book of 120
-// authorities, none of which an engine ever gives back): what it read is in the page's store, and the next reads it
-// from there. It starts from a warmed engine's memory where the page kept one (engine-image-store.mjs), is kept
-// longer while its engine has not grown, and is started again as its user comes back to the page (below), before the
-// first thing asked of it.
-const IDLE_MS = 30_000, RUNTIME_KEPT_MS = 120_000, RUNTIME_GROWN_BYTES = 160 * 1024 * 1024;
-function rested(asked) {
-  clearTimeout(asked.idle);
-  if (native) return;
-  asked.idle = setTimeout(() => {
-    if (asked.pending.size) return;
-    for (const role in runtimes) if (runtimes[role] === asked) runtimes[role] = undefined;
-    asked.close();
-  }, asked.engineBytes <= RUNTIME_GROWN_BYTES ? RUNTIME_KEPT_MS : IDLE_MS);
+function mainRuntime() {
+  if (runtime?.failure) { runtime.close(); runtime = undefined; }
+  return runtime ??= withMounts(startRuntime());
 }
 // The runtime loads once the page has drawn, so the first request finds it ready.
 (globalThis.requestIdleCallback ?? setTimeout)(mainRuntime, { timeout: 2000 });
-// A runtime the page gave up while idle is started again as its user comes back: the page shown, a key or a click.
-if (!native) {
-  document.addEventListener("visibilitychange", () => { if (!document.hidden) mainRuntime(); });
-  for (const type of ["pointerdown", "keydown"]) addEventListener(type, mainRuntime, { capture: true, passive: true });
-}
 
 let nextDraftId = 0;
 function draftPayload(asked, input) {
@@ -267,28 +281,24 @@ function ask(asked, operation, input, { signal, progress, quoteProgress, sourceP
 globalThis.AUTHORITIES_OPERATIONS = async (operation, input, options = {}) => {
   const { signal } = options;
   signal?.throwIfAborted();
-  const asked = runtimeFor(READING.has(operation) ? "reading" : "draft");
-  // A store is every running runtime's now, and a later runtime's as it starts (withMounts).
-  if (operation === "mount-store" && !native) {
-    mounts.set(input.store, input);
-    for (const other of Object.values(runtimes)) if (other && other !== asked)
-      void other.ready.then(() => ask(other, operation, input)).catch(() => { /* its next request reports it */ });
-  }
-  clearTimeout(asked.idle);
+  const asked = mainRuntime();
+  if (operation === "mount-store" && !native) mounts.set(input.store, input);
+  await asked.ready;
+  signal?.throwIfAborted();
+  if (asked.failure) throw asked.failure;
   try {
-    await asked.ready;
-    signal?.throwIfAborted();
-    if (asked.failure) throw asked.failure;
-    try { return await ask(asked, operation, input, options); }
-    catch (error) {
-      if (error?.code === "DRAFT_NOT_RESIDENT" && input?.draft &&
-          !(input.files?.some(file => file.bytes.buffer.byteLength === 0))) {
-        asked.drafts.delete(input.draft);
-        return await ask(asked, operation, input, options);
-      }
-      throw error;
+    const result = await ask(asked, operation, input, options);
+    if (!native && result?.mount) {
+      mounts.set(result.mount.store, result.mount);
+      const { mount: _mount, ...rest } = result;
+      return rest;
     }
-  } finally { rested(asked); }
+    return result;
+  }
+  catch (error) {
+    if (!native && (operation === "a2aj-install" || operation === "a2aj-remove")) mounts.delete("a2aj");
+    throw error;
+  }
 };
 
 /** The page-relative path the loopback server would see, or null for another site.

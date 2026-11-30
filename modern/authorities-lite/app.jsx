@@ -6,7 +6,7 @@ import {canliiPdf,resolveRecord,retrievePdf,download,makeZip,DEFAULT_SERVICE_URL
 import {inspectPdf,inspectOpening,attachFindings,exportPdf,recognizePdf} from './pdf.mjs';import {makeViewer} from './viewer.mjs';
 import {headerIdentities,headerText,matchFolderPdf} from '../../../shared/folder-pdf-match.mjs';import {folderWatch} from '../../../shared/folder-watch.mjs';import {publisherOpenUrl} from '../../../backend/src/lib/legalSourcePresentation.ts';
 import {PdfPageNavigation} from '../../../frontend/src/app/components/shared/views/PdfPageNavigation.tsx';
-import {pdfParser} from '../html/pdf-parse-pool.mjs';import {lazy} from '../html/payload-blocks.mjs';
+import {lazy} from '../html/payload-blocks.mjs';
 // The page names its assets, each read from its data element when first used (build.mjs).
 globalThis.AUTHORITIES_ASSETS=lazy(globalThis.AUTHORITIES_ASSETS);
 
@@ -294,9 +294,7 @@ viewer=makeViewer(document.getElementById('viewer'),emit,({page,count,labels})=>
 window.addEventListener('dragover',e=>e.preventDefault());window.addEventListener('drop',e=>e.preventDefault());
 document.getElementById('viewer-download').onclick=()=>activeRecord&&saveRecord(activeRecord).catch(e=>notice(e.message));
 createRoot(document.getElementById('root')).render(<App/>);
-try{await assetsReady(['structure','pdfWorker']);engine=await createEngine(bytes('structure'),recognizePdf,module=>{
- pdfParser.start(module,{get:async()=>null,put(){}});return pdfParser;
-});notice('');if(paste.trim())parse().catch(e=>notice(e.message));}catch(error){notice(`Runtime failed: ${error.message}`);}
+try{await assetsReady(['structure','pdfWorker']);engine=await createEngine(bytes('structure'),recognizePdf);notice('');if(paste.trim())parse().catch(e=>notice(e.message));}catch(error){notice(`Runtime failed: ${error.message}`);}
 // A folder kept from an earlier visit is watched again, or asked for on the next click.
 keptFolder().then(async dir=>{if(dir)await folder.restore(dir);}).catch(()=>{});
 window.addEventListener('focus',()=>folder.look());

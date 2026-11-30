@@ -33,14 +33,26 @@ export function encodeBase122(bytes) {
 }
 
 export function decodeBase122(text) {
+  // Self-contained: serialized into the unpacker worker via `.toString()`.
+  const ILLEGAL = [0, 10, 13, 38, 60, 92], SHORT = 7;
   const start = text.startsWith("~") ? 1 : 0;
-  const out = new Uint8Array((text.length - start) * 2 + 2);
+  const maxBytes = Math.floor((text.length - start) * 1.75) + 1;
+  let out = new Uint8Array(Math.min(maxBytes, Math.ceil((text.length - start) * 0.95) + 32));
   let len = 0, cur = 0, bits = 0;
   const push7 = (val) => {
     val <<= 1;
     cur |= val >>> bits;
     bits += 7;
-    if (bits >= 8) { out[len++] = cur; bits -= 8; cur = (val << (7 - bits)) & 0xff; }
+    if (bits >= 8) {
+      if (len >= out.length) {
+        const grown = new Uint8Array(maxBytes);
+        grown.set(out);
+        out = grown;
+      }
+      out[len++] = cur;
+      bits -= 8;
+      cur = (val << (7 - bits)) & 0xff;
+    }
   };
   for (let i = start; i < text.length; i += 1) {
     const c = text.charCodeAt(i);

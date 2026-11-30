@@ -20,7 +20,7 @@ class WasiExit extends Error {
  *  @param {{ size(path: string): number | undefined, read(path: string, target: Uint8Array, position: number): number }}
  *    [options.mounted] files read in place from elsewhere (the stores the user picked), whose paths in `fs` stand in
  *    for them */
-export function createWasi(fs, { stdout = console.log, stderr = console.error, env = {}, mounted, written } = {}) {
+export function createWasi(fs, { stdout = console.log, stderr = console.error, env = {}, mounted, fetch: fetchImpl = globalThis.fetch } = {}) {
   let memory, exports;
   const view = () => new DataView(memory.buffer);
   const bytes = () => new Uint8Array(memory.buffer);
@@ -52,8 +52,15 @@ export function createWasi(fs, { stdout = console.log, stderr = console.error, e
   const iovecs = (pointer, count) => Array.from({ length: count }, (_, index) => ({
     buffer: view().getUint32(pointer + index * 8, true), length: view().getUint32(pointer + index * 8 + 4, true),
   }));
-  // A mounted file's path in `fs` stats as the file.
-  const fileStat = (entry) => entry.mounted ? fs.statSync(entry.mounted) : fs.fstatSync(entry.handle);
+  // A mounted file's path in `fs` stats as the file (live size for writable OPFS handles).
+  const mountedStat = (target) => {
+    const stat = fs.statSync(target), size = mounted?.size(target);
+    if (size === undefined) return stat;
+    const wrapped = Object.create(stat);
+    wrapped.size = size;
+    return wrapped;
+  };
+  const fileStat = (entry) => entry.mounted ? mountedStat(entry.mounted) : fs.fstatSync(entry.handle);
   /** Reads a file's bytes at `position` into the iovecs; the number read. */
   const readAt = (entry, pointer, count, position) => {
     let total = 0;
@@ -100,13 +107,40 @@ export function createWasi(fs, { stdout = console.log, stderr = console.error, e
       return answered ? answered(failed) : failed;
     }
   };
+  const carryAsync = async ({ url, accept, body, contentType, authorization }) => {
+    const headers = { Accept: accept };
+    if (body != null) headers["Content-Type"] = contentType;
+    if (authorization != null) headers.Authorization = authorization;
+    try {
+      const response = await fetchImpl(url, {
+        method: body == null ? "GET" : "POST",
+        headers,
+        ...(body != null ? { body } : {}),
+        ...(typeof AbortSignal?.timeout === "function" ? { signal: AbortSignal.timeout(15_000) } : {}),
+      });
+      return {
+        status: response.status,
+        body: await response.text(),
+        retryAfter: response.headers.get("retry-after"),
+      };
+    } catch (error) {
+      return { failure: error?.name === "TimeoutError" ? "timeout" : "unreachable" };
+    }
+  };
   // Requests begun are out four at a time, as the lookups of a runtime with threads are (mapBounded), however many
   // calls ask at once: the sources answering them count and limit requests. One asked while it is already out for
   // another call is that same request (several lookups begin by asking what their source covers).
   const queued = [], flying = new Map();
   let flights = 0;
   const begun = (asked) => {
-    const go = (answered) => { flights += 1; carry(JSON.parse(asked), (answer) => { flights -= 1; queued.shift()?.(); answered(answer); }); };
+    const go = (answered) => {
+      flights += 1;
+      void carryAsync(JSON.parse(asked)).then((answer) => {
+        flights -= 1;
+        queued.shift()?.();
+        answered(answer);
+      });
+    };
     const reply = new Promise((answered) => { if (flights < 4) go(answered); else queued.push(() => go(answered)); })
       .finally(() => flying.delete(asked));
     flying.set(asked, reply);
@@ -184,33 +218,21 @@ export function createWasi(fs, { stdout = console.log, stderr = console.error, e
       out.setBigUint64(pointer + 16, 0xffffffffffffffffn, true);
       return ERRNO.SUCCESS;
     },
-    // The parse cache touches what it reads so pruning drops the least recently used.
-    fd_filestat_set_times: (fd, atime, mtime, flags) => guard(() => {
+    fd_filestat_set_times: () => ERRNO.NOSYS,
+    fd_sync: (fd) => guard(() => {
       const entry = fds.get(fd);
       if (!entry) return ERRNO.BADF;
-      if (entry.kind !== "file" || entry.mounted) return;
-      const now = Date.now() / 1000, seconds = (time, set, setNow) =>
-        flags & setNow ? now : flags & set ? Number(time) / 1e9 : undefined;
-      const stat = fs.fstatSync(entry.handle);
-      fs.futimesSync(entry.handle, seconds(atime, 1, 2) ?? stat.atimeMs / 1000,
-        seconds(mtime, 4, 8) ?? stat.mtimeMs / 1000);
+      if (entry.writable) mounted?.flush?.(entry.mounted);
     }),
-    fd_sync: (fd) => fds.has(fd) ? ERRNO.SUCCESS : ERRNO.BADF,
     // SQLite (the A2AJ store) asks for these: flags it sets have no effect on these files.
     fd_fdstat_set_flags: (fd) => fds.has(fd) ? ERRNO.SUCCESS : ERRNO.BADF,
     fd_filestat_set_size: (fd, size) => guard(() => {
       const entry = fds.get(fd);
       if (entry?.kind !== "file") return ERRNO.BADF;
-      if (entry.mounted) return ERRNO.ACCES;
-      fs.ftruncateSync(entry.handle, Number(size));
+      if (!entry.writable) return ERRNO.ACCES;
+      mounted.truncate(entry.mounted, Number(size));
     }),
-    path_filestat_set_times: (fd, _flags, pointer, length, atime, mtime, flags) => guard(() => {
-      const target = resolve(fd, pointer, length);
-      if (!target) return ERRNO.BADF;
-      const now = Date.now() / 1000, stat = fs.statSync(target), seconds = (time, set, setNow) =>
-        flags & setNow ? now : flags & set ? Number(time) / 1e9 : undefined;
-      fs.utimesSync(target, seconds(atime, 1, 2) ?? stat.atimeMs / 1000, seconds(mtime, 4, 8) ?? stat.mtimeMs / 1000);
-    }),
+    path_filestat_set_times: () => ERRNO.NOSYS,
     // No file here is a link.
     path_readlink: () => ERRNO.INVAL,
     path_remove_directory: (fd, pointer, length) => guard(() => {
@@ -247,7 +269,10 @@ export function createWasi(fs, { stdout = console.log, stderr = console.error, e
     fd_close: (fd) => guard(() => {
       const entry = fds.get(fd);
       if (!entry) return ERRNO.BADF;
-      if (entry.kind === "file" && !entry.mounted) fs.closeSync(entry.handle);
+      if (entry.kind === "file") {
+        if (entry.writable) mounted?.flush?.(entry.mounted);
+        if (!entry.mounted) fs.closeSync(entry.handle);
+      }
       fds.delete(fd);
     }),
     fd_read: (fd, pointer, count, readPointer) => guard(() => {
@@ -284,8 +309,9 @@ export function createWasi(fs, { stdout = console.log, stderr = console.error, e
         const chunk = bytes().slice(buffer, buffer + length);
         if (entry.kind === "stdio") { entry.write?.(decoder.decode(chunk).replace(/\n$/, "")); total += length; continue; }
         if (entry.kind !== "file") return ERRNO.BADF;
-        if (entry.append) entry.position = fs.fstatSync(entry.handle).size;
-        const written = fs.writeSync(entry.handle, chunk, 0, length, entry.position);
+        if (!entry.writable) return ERRNO.ACCES;
+        if (entry.append) entry.position = fileStat(entry).size;
+        const written = mounted.write(entry.mounted, chunk, entry.position);
         entry.position += written; total += written;
       }
       view().setUint32(writtenPointer, total, true);
@@ -312,24 +338,15 @@ export function createWasi(fs, { stdout = console.log, stderr = console.error, e
     path_filestat_get: (fd, _flags, pointer, length, statPointer) => guard(() => {
       const target = resolve(fd, pointer, length);
       if (!target) return ERRNO.BADF;
-      writeFilestat(statPointer, fs.statSync(target));
+      writeFilestat(statPointer, mountedStat(target));
     }),
     path_create_directory: (fd, pointer, length) => guard(() => {
       const target = resolve(fd, pointer, length);
       if (!target) return ERRNO.BADF;
       fs.mkdirSync(target);
     }),
-    path_rename: (fd, oldPointer, oldLength, newFd, newPointer, newLength) => guard(() => {
-      const from = resolve(fd, oldPointer, oldLength), to = resolve(newFd, newPointer, newLength);
-      if (!from || !to) return ERRNO.BADF;
-      fs.renameSync(from, to);
-      written?.(to);
-    }),
-    path_unlink_file: (fd, pointer, length) => guard(() => {
-      const target = resolve(fd, pointer, length);
-      if (!target) return ERRNO.BADF;
-      fs.unlinkSync(target);
-    }),
+    path_rename: () => ERRNO.NOSYS,
+    path_unlink_file: () => ERRNO.NOSYS,
     path_open: (fd, _dirflags, pointer, length, oflags, rightsBase, _inheriting, fdflags, openedPointer) => guard(() => {
       const target = resolve(fd, pointer, length);
       if (!target) return ERRNO.BADF;
@@ -337,9 +354,12 @@ export function createWasi(fs, { stdout = console.log, stderr = console.error, e
       try { stat = fs.statSync(target); } catch (error) { if (error?.code !== "ENOENT") throw error; }
       const write = (BigInt(rightsBase) & RIGHT_FD_WRITE) !== 0n;
       if (mounted?.size(target) !== undefined) {
-        if (write || oflags & (OFLAGS.TRUNC | OFLAGS.DIRECTORY)) return ERRNO.ACCES;
+        if (oflags & OFLAGS.DIRECTORY) return ERRNO.NOTDIR;
+        const canWrite = !!mounted.writable?.(target);
+        if (!canWrite && (write || oflags & OFLAGS.TRUNC)) return ERRNO.ACCES;
         if (oflags & OFLAGS.CREAT && oflags & OFLAGS.EXCL) return ERRNO.EXIST;
-        fds.set(nextFd, { kind: "file", mounted: target, position: 0 });
+        if (canWrite && (oflags & OFLAGS.TRUNC)) mounted.truncate(target, 0);
+        fds.set(nextFd, { kind: "file", mounted: target, position: 0, append: !!(fdflags & FDFLAGS_APPEND), writable: canWrite });
       } else if (stat?.isDirectory() || oflags & OFLAGS.DIRECTORY) {
         if (!stat) return ERRNO.NOENT;
         if (!stat.isDirectory()) return ERRNO.NOTDIR;
@@ -347,12 +367,9 @@ export function createWasi(fs, { stdout = console.log, stderr = console.error, e
         if (write || oflags & OFLAGS.TRUNC) return ERRNO.ISDIR;
         fds.set(nextFd, { kind: "dir", path: target });
       } else {
-        if (oflags & OFLAGS.EXCL && oflags & OFLAGS.CREAT && stat) return ERRNO.EXIST;
-        if (!stat && !(oflags & OFLAGS.CREAT)) return ERRNO.NOENT;
-        const flags = write ? (oflags & OFLAGS.TRUNC || !stat ? "w+" : "r+") : "r";
-        const handle = fs.openSync(target, flags);
-        if (write) written?.(target);
-        fds.set(nextFd, { kind: "file", handle, position: 0, append: !!(fdflags & FDFLAGS_APPEND) });
+        if (write || (oflags & (OFLAGS.CREAT | OFLAGS.TRUNC))) return ERRNO.ACCES;
+        if (!stat) return ERRNO.NOENT;
+        fds.set(nextFd, { kind: "file", handle: fs.openSync(target, "r"), position: 0, append: false });
       }
       view().setUint32(openedPointer, nextFd, true);
       nextFd += 1;

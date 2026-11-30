@@ -28,8 +28,14 @@ const unpacking = new Map();
 export function assetsReady(names) {
   return Promise.all(names.filter(name => packed().has(name)).map(name => {
     if (!unpacking.has(name)) unpacking.set(name, (async () => {
-      const response = await inflateAsset(packedValue(name));
-      if (DATA_URLS[name]) dataUrls.set(name, await asDataUrl(new Blob([await response.blob()], { type: DATA_URLS[name] })));
+      const raw = packedValue(name), mime = DATA_URLS[name];
+      if (typeof raw === 'string' && typeof globalThis.AUTHORITIES_UNPACK === 'function') {
+        const value = await globalThis.AUTHORITIES_UNPACK(raw, mime);
+        if (mime) dataUrls.set(name, value); else decoded.set(name, new Uint8Array(value));
+        return;
+      }
+      const response = await inflateAsset(raw);
+      if (mime) dataUrls.set(name, await asDataUrl(new Blob([await response.blob()], { type: mime })));
       else decoded.set(name, new Uint8Array(await response.arrayBuffer()));
     })());
     return unpacking.get(name);

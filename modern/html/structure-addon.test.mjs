@@ -26,14 +26,14 @@ test('cold and explicitly warmed engines read the same Canadian and US authoriti
   const request = { text: 'Épine v Rivière, 2034 FC 744 at paras 2–4; 42 U.S.C. § 1983; 123 F.3d 456 (1997).',
     offsetUnit: 'utf16' };
   try {
-    const cold = addon.citationEngineCall('extract', request);
+    const cold = addon.citationExtract(request.text, {}, request.offsetUnit);
     assert.equal(cold.citations.length, 3);
     const keys = cold.citations.filter(citation => citation.authority === 'case').map(citation => citation.key);
     assert.ok(keys.length && keys.every(Boolean));
     assert.deepEqual(addon.a2ajAliasGroups('/not-installed/a2aj.sqlite', keys).map(group => group.keys),
       keys.map(key => [key]));
-    addon.citationEngineCall('warm', {});
-    assert.deepEqual(addon.citationEngineCall('extract', request), cold);
+    for (let step = 0; step < 32 && addon.citationWarmStep(step); step += 1) {}
+    assert.deepEqual(addon.citationExtract(request.text, {}, request.offsetUnit), cold);
   } finally { addon.recycle(); }
 });
 
@@ -45,13 +45,13 @@ test('opens and reopens a PDF prepared with the host recognizer without a native
     const bytes = await pdf.save();
     const sourceSha256 = createHash('sha256').update(bytes).digest('hex');
     const profile = { cacheDir: '/cache', ocr: { provider: 'indra', settings: { model_pack: '/not-installed' } } };
-    const prepared = await addon.preparePdfDocument(bytes, profile);
-    const request = { documentId: 'notice', versionId: 'v1', fileType: 'pdf', sourceSha256,
-      pdf: { ...profile, cacheKey: prepared.cacheKey } };
-    const retained = await addon.openSource(undefined, request);
+    const request = { documentId: 'notice', versionId: 'v1', fileType: 'pdf', sourceSha256, pdf: profile };
+    const retained = await addon.openSource(bytes, request);
+    const cacheKey = addon.pdfDocumentSummary(retained)?.cacheKey;
+    assert.ok(cacheKey);
     assert.match(addon.documentText(retained), /The harbour board must give written notice/);
     addon.recycle();
-    const reopened = await addon.openSource(undefined, request);
+    const reopened = await addon.openSource(undefined, { ...request, pdf: { ...profile, cacheKey } });
     assert.equal(addon.documentText(reopened), addon.documentText(await addon.openSource(bytes,
       { ...request, versionId: 'v2', pdf: profile })));
   } finally { addon.recycle(); }
@@ -88,12 +88,12 @@ test('retains the host recognition when a scan is opened and restored by cache k
     const geometry = await addon.pdfPassageGeometry(document, [{id: 'notice', locatorKind: 'paragraph', locator: '1',
       exactQuotes: ['written notice before refusing a permit']}]);
     assert.equal(geometry.targets[0].status, 'found');
-    assert.deepEqual(geometry.targets[0].pages[0].passageRects, [[72, 72, 500, 90]]);
+    assert.deepEqual(geometry.targets[0].pages[0].passageRects, [[72 / 612, 72 / 792, 500 / 612, 90 / 792]]);
     assert.match(geometry.targets[0].pages[0].text, /written notice before refusing a permit/);
     assert.equal(geometry.targets[0].quotes[0].status, 'unavailable', 'line geometry makes no word-level claim');
     const recovered = await addon.pdfPassageGeometry(document, [{id: 'answer', locatorKind: 'paragraph', locator: '2'}]);
     assert.equal(recovered.targets[0].status, 'found');
-    assert.deepEqual(recovered.targets[0].pages[0].passageRects, [[72, 102, 500, 120]]);
+    assert.deepEqual(recovered.targets[0].pages[0].passageRects, [[72 / 612, 102 / 792, 500 / 612, 120 / 792]]);
     assert.match(recovered.targets[0].pages[0].text, /The applicant received the notice/);
     addon.recycle();
     const reopened = await addon.openSource(undefined, { ...request,

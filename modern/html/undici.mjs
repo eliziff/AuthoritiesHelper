@@ -7,7 +7,13 @@ import { DECISIA_HOSTS, LEGISLATION_PDF_HOSTS } from "../../../backend/src/lib/l
 
 import { DEFAULT_SERVICE_URL } from "../provider-pdf-service.mjs";
 import { keepAnswer, keepPdf, keptAnswer, keptPdf } from "./source-pdf-cache.mjs";
-import { process } from "./node/globals.mjs";
+
+let providerServiceUrl = "";
+let pdfServiceUrl = "";
+export function configureServices(options = {}) {
+  if (options.providerServiceUrl !== undefined) providerServiceUrl = options.providerServiceUrl || "";
+  if (options.pdfServiceUrl !== undefined) pdfServiceUrl = options.pdfServiceUrl || "";
+}
 
 const DIRECT_HOSTS = new Set(["api.a2aj.ca"]);
 // A page built with the ukCaseLaw option (the ALR Quote Verifier) also reads UK decisions from the National
@@ -46,7 +52,7 @@ async function directAnswer(url, init) {
 let serviceFetch = (url, init) => globalThis.fetch(url, init);
 export const useServiceFetch = (fetch) => { serviceFetch = fetch; };
 async function providerAnswer(url, init) {
-  const endpoint = process.env.ALR_PROVIDER_SERVICE_URL || new URL("source", DEFAULT_SERVICE_URL).href;
+  const endpoint = providerServiceUrl || new URL("source", DEFAULT_SERVICE_URL).href;
   const headers = new Headers(init.headers), token = headers.get("authorization")?.replace(/^Token\s+/iu, "")
     || (url.hostname === "api.govinfo.gov" ? url.searchParams.get("api_key") : null);
   const source = new URL(url);
@@ -91,7 +97,7 @@ async function publisherPdf(url, init) {
   return new Response(bytes.slice(), { status, headers });
 }
 async function servicePdf(url, init) {
-  const service = new URL(process.env.ALR_PDF_SERVICE_URL || new URL("pdf", DEFAULT_SERVICE_URL).href);
+  const service = new URL(pdfServiceUrl || new URL("pdf", DEFAULT_SERVICE_URL).href);
   service.searchParams.set("source", url.href);
   const request = { signal: init.signal, credentials: "omit", referrerPolicy: "no-referrer" };
   let response;
@@ -112,11 +118,6 @@ async function servicePdf(url, init) {
   const bytes = new Uint8Array(await response.arrayBuffer());
   if (response.headers.get("content-type")?.startsWith("application/pdf")) await keepPdf(url.href, bytes);
   return { bytes, status: response.status, headers: response.headers };
-}
-
-export class Agent {
-  constructor() {}
-  close() { return Promise.resolve(); }
 }
 
 // "Use only local data" (local-stores.mjs): no host is asked anything while it is on.
@@ -142,4 +143,4 @@ export const fetch = __NETWORK__ ? networkFetch : async (input) => {
   const url = new URL(typeof input === "string" || input instanceof URL ? input : input.url);
   throw new Error(`${url.hostname} cannot be reached: this page reads only data on this computer. Attach the PDF instead.`);
 };
-export default { Agent, fetch };
+export default { fetch };

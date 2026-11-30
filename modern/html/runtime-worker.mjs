@@ -1,98 +1,107 @@
 // The shared Authorities application operations, called directly from the page worker.
-import { Buffer } from "buffer";
-import fs from "./node/fs.mjs";
-import { ENGINE_PATH, process } from "./node/globals.mjs";
+import fs from "./wasi-fs.mjs";
 import { createWasi } from "./wasi.mjs";
-import { mounted } from "node:sqlite";
 import { createStructureAddon } from "./structure-addon.mjs";
 import { ApplicationError } from "../../../backend/src/lib/applicationError";
-import { createAuthoritiesOperations } from "../../../backend/src/lib/authoritiesOperations";
-import { authoritySourceServices } from "../../../backend/src/lib/authoritiesSourceResolution";
+import { createAuthoritiesBookOperations } from "../../../backend/src/lib/authoritiesBookOperations";
+import { authoritySourceServices } from "../../../backend/src/lib/authoritiesSources";
+import { PublisherDownloadFailure, publisherOriginalUrls } from "../../../backend/src/lib/publisherOriginal";
 import { reachForeignCaseHosts } from "../../../backend/src/lib/legalSources";
-import { structureNative } from "../../../backend/src/lib/structureNative";
+import { structureNative, useStructureNative } from "../../../backend/src/lib/structureNative";
+import { hasPdfEndMarker } from "../../../shared/pdf-integrity.mjs";
+import { bytesToUtf8 } from "../../../shared/bytes.mjs";
+import { sha256 } from "./sha256.mjs";
+import { configureServices, fetch as browserFetch } from "./undici.mjs";
 import { keptPdf, pageAnswered } from "./source-pdf-cache.mjs";
-import { engineWrote, parseCache, parseCacheAnswered } from "./parse-cache.mjs";
+
+const MAX_ORIGINAL_PDF_BYTES = 100 * 1024 * 1024;
+const UNANSWERED_CODES = new Set(["timeout", "publisher_error", "service_error", "rate_limited"]);
+
+async function browserDownloadOriginalPdf(input, signal) {
+  const { sourceUrl: rawSource, pdfUrl } = input;
+  const queue = publisherOriginalUrls(rawSource, pdfUrl);
+  let failed = false;
+  for (const rawUrl of queue.slice(0, 12)) {
+    signal?.throwIfAborted();
+    let response;
+    try {
+      const requestSignal = signal ? AbortSignal.any([signal, AbortSignal.timeout(30_000)]) : AbortSignal.timeout(30_000);
+      response = await browserFetch(rawUrl, {
+        signal: requestSignal,
+        headers: { Accept: "application/pdf, application/octet-stream" },
+      });
+    } catch (error) {
+      signal?.throwIfAborted();
+      const { code, pdfUrl: advertisedPdf } = error ?? {};
+      if (code === "verification_required") throw new PublisherDownloadFailure(rawUrl, "blocked", advertisedPdf);
+      if (code === "origin_denied") throw new PublisherDownloadFailure(rawUrl, "refused");
+      if (error instanceof TypeError || error?.name === "TimeoutError" || UNANSWERED_CODES.has(String(code))) {
+        failed = true;
+        continue;
+      }
+      throw error;
+    }
+    if (!response.ok) {
+      await response.body?.cancel().catch(() => undefined);
+      continue;
+    }
+    const bytes = new Uint8Array(await response.arrayBuffer());
+    if (!bytes.byteLength || bytes.byteLength > MAX_ORIGINAL_PDF_BYTES ||
+        !bytesToUtf8(bytes.subarray(0, 1024)).includes("%PDF-") || !hasPdfEndMarker(bytes)) {
+      continue;
+    }
+    return { bytes, sourceSha256: sha256(bytes), url: response.url || rawUrl };
+  }
+  if (failed) throw new PublisherDownloadFailure(rawSource ?? pdfUrl ?? "", "failed");
+  return null;
+}
 
 // A page built without the US and UK publishers' hosts (undici.mjs) looks for no decision there.
 reachForeignCaseHosts(__UK_CASE_LAW__);
 
-// structureNative() loads its engine through process.dlopen: here, the same crate compiled for WASI, compiled once by
-// the page and given to each of its runtimes.
+// The engine compiled once by the page and installed onto structureNative without a filesystem probe.
 let engineModule;
-// The engine's id; where the page kept a warmed engine's memory for it, an instance given that memory, which the first
-// engine is; the engine's instance; whether it began from that memory; and whether an operation has been run.
-let engineId, warmed = null, engineInstance, restored = false, touched = false;
-let recognitionId = 0;
+let mountedStores;
+let hostId = 0;
 const recognition = new Map();
-function recognizePdf(bytes, sourceSha256, pages, signal, completed) {
-  const id = ++recognitionId;
+function askHost(type, cancelType, payload, transfer = [], { signal, completed } = {}) {
+  const id = ++hostId;
   return new Promise((resolve, reject) => {
     const abort = () => {
       recognition.delete(id);
-      self.postMessage({ type: 'cancel-recognition', id });
-      reject(new DOMException('Recognition cancelled', 'AbortError'));
+      self.postMessage({ type: cancelType, id });
+      reject(new DOMException("Recognition cancelled", "AbortError"));
     };
-    signal?.addEventListener('abort', abort, { once: true });
-    recognition.set(id, { resolve, reject, completed, cleanup: () => signal?.removeEventListener('abort', abort) });
-    const copy = new Uint8Array(bytes);
-    self.postMessage({ type: 'recognize', id, bytes: copy, sourceSha256, pages }, [copy.buffer]);
+    signal?.addEventListener("abort", abort, { once: true });
+    recognition.set(id, { resolve, reject, completed, cleanup: () => signal?.removeEventListener("abort", abort) });
+    self.postMessage({ type, id, ...payload }, transfer);
   });
+}
+function recognizePdf(bytes, sourceSha256, pages, signal, completed) {
+  const copy = new Uint8Array(bytes);
+  return askHost("recognize", "cancel-recognition", { bytes: copy, sourceSha256, pages }, [copy.buffer], { signal, completed });
 }
 /** An instance of the engine and its host, not yet started. */
 function engineHost() {
   let stderr = "";
   const wasi = createWasi(fs, { stderr: (text) => { stderr = `${stderr}\n${text}`.slice(-4_000); },
-    // The PDF parse cache lives in this tab's memory, not on a disk: keep it small.
-    env: { LEGALPDF_CACHE_MAX_BYTES: String(64 * 1024 * 1024) },
-    // The engine reads the stores the user picked (the A2AJ store) itself.
-    mounted, written: engineWrote });
+    // The engine reads the mounted local stores (the A2AJ store) and routes HTTP via undici.mjs.
+    mounted: mountedStores, fetch: browserFetch });
   const instance = new WebAssembly.Instance(engineModule, wasi.imports);
   // The panic hook writes "thread ... panicked at file:line:\nmessage".
   return { wasi, instance, host: { instance, close: wasi.close, pass: wasi.pass,
     panic: () => stderr.split(/panicked at [^\n]*\n/u).at(-1).trim().split("\n")[0] ?? "" } };
 }
-/** An instance given the warmed engine's memory the page kept (engine-image-store.mjs), read straight into its own. */
-async function warmedHost(image) {
-  const made = engineHost(), memory = made.instance.exports.memory, lacking = image.size - memory.buffer.byteLength;
-  if (lacking > 0) memory.grow(lacking / 65536);
-  let at = 0;
-  for (const reader = image.stream().getReader(); ;) {
-    const { done, value } = await reader.read();
-    if (done) break;
-    new Uint8Array(memory.buffer, at, value.byteLength).set(value);
-    at += value.byteLength;
-  }
-  if (at !== image.size) throw new Error("The kept engine memory was cut short");
-  return made;
-}
-process.dlopen = (module, filename) => {
-  if (filename !== ENGINE_PATH || !engineModule) throw new Error(`Cannot load ${filename}`);
-  module.exports = createStructureAddon({ instantiate: () => {
-    // The first engine is the instance given the warmed memory, where the page kept one.
-    const { wasi, instance, host } = warmed ?? engineHost();
-    wasi.initialize(instance, !!warmed);
-    warmed = null;
-    engineInstance = instance;
-    return host;
-  } }, (bytes) => Buffer.from(bytes.buffer, bytes.byteOffset, bytes.byteLength), recognizePdf, { cache: parseCache });
-};
-
 // A product with its own preparation (Authority Linker) builds it before its first document arrives.
 // It stops when the first operation arrives: a document builds what it reads itself, and steps run beside it only
 // held its reading up (a brief chosen as the page opened waited 0.7 s behind them).
 const warming = new AbortController();
 async function warmEngine() {
-  if (!operations["warm-up"]) return;
+  if (!operations["warm-up"] || warming.signal.aborted) return;
   try {
     await operations["warm-up"](undefined, { signal: warming.signal });
-    // Warmed and asked nothing yet, the engine's memory is what any runtime's warmed engine holds: the page keeps it,
-    // and a runtime started after this one begins from it. One that began from it has nothing new to keep.
-    if (!warming.signal.aborted && !touched && !restored && engineId && engineInstance)
-      self.postMessage({ type: "engine-image", memory: new Blob([new Uint8Array(engineInstance.exports.memory.buffer)]) });
   } catch (error) {
     if (!warming.signal.aborted) console.warn("The engine could not be warmed", error);
-    // A kept memory this engine could not start from is dropped: the next runtime warms its own.
-    if (restored) self.postMessage({ type: "engine-image", memory: null });
   }
 }
 let operations;
@@ -104,7 +113,6 @@ function keepResidentDraft(draftId, draft) {
 }
 async function handle({ id, operation, input }) {
   warming.abort();
-  touched = true;
   const controller = new AbortController();
   active.set(id, controller);
   try {
@@ -127,8 +135,7 @@ async function handle({ id, operation, input }) {
     controller.signal.throwIfAborted();
     // Each result owns its outgoing copies; moving them cannot detach cached native buffers.
     const outgoing = { ...result, files: result.files?.map(file => ({ ...file, bytes: Uint8Array.from(file.bytes) })) };
-    // With how large its engine's memory has grown, which never shrinks: the page replaces a runtime left idle and grown.
-    self.postMessage({ type: "result", id, result: outgoing, engineBytes: structureNative().memoryBytes?.() ?? 0 },
+    self.postMessage({ type: "result", id, result: outgoing },
       (outgoing.files ?? []).map(file => file.bytes.buffer));
   } catch (error) {
     if (!controller.signal.aborted) {
@@ -140,9 +147,11 @@ async function handle({ id, operation, input }) {
   } finally { active.delete(id); }
 }
 
+let a2ajIdbHandler;
+
 self.onmessage = async ({ data }) => {
   if (data.type === "source-pdf" || data.type === "source-answer") pageAnswered(data);
-  else if (data.type === "parse-cache") parseCacheAnswered(data);
+  else if (data.type === "a2aj-idb") a2ajIdbHandler?.(data);
   else if (data.type === "recognize-progress") recognition.get(data.id)?.completed?.(data.recognized);
   else if (data.type === "recognized") {
     const pending = recognition.get(data.id);
@@ -151,25 +160,36 @@ self.onmessage = async ({ data }) => {
     data.error ? pending.reject(new Error(data.error)) : pending.resolve(data.result);
   } else if (data.type === "init") {
     try {
-      if (__NETWORK__ && data.providerServiceUrl) process.env.ALR_PROVIDER_SERVICE_URL = data.providerServiceUrl;
-      if (__NETWORK__ && data.pdfServiceUrl) process.env.ALR_PDF_SERVICE_URL = data.pdfServiceUrl;
+      if (__NETWORK__) configureServices({ providerServiceUrl: data.providerServiceUrl, pdfServiceUrl: data.pdfServiceUrl });
+      if (__LOCAL_STORES__) mountedStores = (await import("./mounted-files.mjs")).mounted;
       engineModule = data.module;
-      engineId = data.engineId;
-      // A kept memory that cannot be read is done without: the engine warms as it does where none is kept.
-      warmed = data.image ? await warmedHost(data.image).catch(() => null) : null;
-      restored = !!warmed;
-      // structureNative() checks that its engine file exists before loading it.
-      fs.mkdirSync("/engine", { recursive: true });
-      fs.writeFileSync(ENGINE_PATH, "");
+      useStructureNative(createStructureAddon({ instantiate: () => {
+        const { wasi, instance, host } = engineHost();
+        wasi.initialize(instance);
+        return host;
+      } }, (bytes) => bytes, recognizePdf));
       if (data.doc) {
         fs.mkdirSync("/doc", { recursive: true });
         fs.writeFileSync("/doc/doc.safetensors", data.doc);
       }
       // A publisher's original the page kept from an earlier fetch stands in for one it blocked now.
-      operations = createAuthoritiesOperations({ services: { ...authoritySourceServices, stored: keptPdf },
-        citedCases: __CASE_MISMATCH_MODE__ });
-      // A page built with local stores (runtime-bundle.mjs) gives the runtime the files it reads them from.
-      if (__LOCAL_STORES__) operations["mount-store"] = (await import("./local-stores.mjs")).mountStore;
+      operations = createAuthoritiesBookOperations({
+        services: { ...authoritySourceServices, stored: keptPdf, download: browserDownloadOriginalPdf },
+        citedCases: __CASE_MISMATCH_MODE__,
+      });
+      // A page built with local stores (runtime-bundle.mjs) gives the runtime the files it reads them from,
+      // and installs/mounts the local A2AJ database in browser OPFS.
+      if (__LOCAL_STORES__) {
+        const { mountStore } = await import("./local-stores.mjs");
+        const { a2ajIdbAnswered, autoMountA2AJ, a2ajStatus, a2ajInstall, a2ajRemove, a2ajSetLocalOnly } = await import("./a2aj-browser-install.mjs");
+        a2ajIdbHandler = a2ajIdbAnswered;
+        operations["mount-store"] = mountStore;
+        operations["a2aj-status"] = a2ajStatus;
+        operations["a2aj-install"] = a2ajInstall;
+        operations["a2aj-remove"] = a2ajRemove;
+        operations["a2aj-local-only"] = a2ajSetLocalOnly;
+        await autoMountA2AJ();
+      }
       // While the page waits for its first brief, each of its runtimes builds the citation grammars a reading builds
       // first: 0.7 s native, several times that here. It goes a step at a time, between the operations that arrive.
       operations["warm-up"] ??= async (_input, { signal } = {}) => {

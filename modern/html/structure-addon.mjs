@@ -9,7 +9,7 @@ import { structureEngineAddon } from "../../../shared/structure-engine.mjs";
  * @param recognizePdf the host's recognizer of scanned pages
  * @param {{ cache?: object }} [pdfs] where the host keeps what this engine parses (shared/structure-engine.mjs)
  */
-export function createStructureAddon({ instantiate }, toBuffer, recognizePdf, { cache } = {}) {
+export function createStructureAddon({ instantiate }, toBuffer, recognizePdf) {
   // A Rust panic traps the instance and leaves its memory unusable; the next call starts a new one.
   let engine = null;
   const call = (request) => {
@@ -44,5 +44,5 @@ export function createStructureAddon({ instantiate }, toBuffer, recognizePdf, { 
       dropped?.close?.();
       return dropped?.panic() ?? "";
     },
-  }, { toBuffer, recognizePdf, cache });
+  }, { toBuffer, recognizePdf });
 }

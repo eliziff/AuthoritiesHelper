@@ -2,8 +2,7 @@ import { Buffer } from "buffer";
 import JSZip from "jszip";
 import { importStandaloneAuthoritiesFile } from "../../../backend/src/lib/authoritiesImport";
 import { structureNative } from "../../../backend/src/lib/structureNative";
-import { writeDocxSpans, type DocxSpanWrite } from "../../../backend/src/lib/docxOperations";
-import { sourceUrl } from "../../../backend/src/lib/legalSourceLinks";
+import type { DocxSpanWrite } from "../../../shared/engine-types/DocxSpanWrite";
 import { authoritySourceUrl } from "../../../shared/authorities-sources.mjs";
 import { partLinks, writtenAddress } from "../../../shared/runtime/wordLinks.mjs";
 
@@ -76,10 +75,10 @@ export function createAuthoritiesOperations() {
       const unit = units.get(occurrence.unitId)!;
       if (!input.body && unit.kind !== "footnote") continue;
       const authority = occurrence.authorityId ? draft.authorities[occurrence.authorityId] : null;
-      const page = sourceUrl(occurrence.link || (authority && ((authority.kind === "legislation"
+      const page = native.sourceUrl(occurrence.link || (authority && ((authority.kind === "legislation"
         ? authority.canlii?.find((page) => page.legislation && page.en)?.en : input.neutralOnly ? authority.canlii?.find((page) => !page.legislation && page.en)?.en
           : native.canliiAliasTarget(authority.citation))
-        ?? authoritySourceUrl(authority))) || "");
+        ?? authoritySourceUrl(authority))) || "", null);
       if (!page) continue;
       // The pinpoints as the import read them, at the words the unit writes for each.
       const pinpoints = occurrence.pinpoints.flatMap(({ kind, start, end, first, last }) => start === undefined || end === undefined
@@ -97,7 +96,7 @@ export function createAuthoritiesOperations() {
       }
     }
     context?.progress?.("Adding links…");
-    const result = await writeDocxSpans(bytes, draft.units, writes, "Authority Linker");
+    const result = await structureNative().docxWriteSpans(bytes, draft.units, writes, "Authority Linker");
     return { data: { added: result.written.filter(Boolean).length }, files: [{ role: "docx", mimeType: DOCX,
       filename: file.filename.replace(/\.docx$/iu, " [linked].docx"), bytes: new Uint8Array(result.bytes) }] };
   } };

@@ -1,19 +1,28 @@
 // Rendering/recognition adapter; the Rust parser still owns page selection and structure.
 import { assetsReady, assetURL } from '../browser-ocr/assets.mjs';
-import { ocrParallelism, prepareOCR, recognizePage } from '../browser-ocr/ocr.mjs';
+import { disposeOCR, ocrParallelism, prepareOCR, recognizePage } from '../browser-ocr/ocr.mjs';
 import { readCachedPages, writeCachedPage } from './ocr-cache.mjs';
 
 // PDF.js opens and draws the pages in one worker (raster-worker.mjs), so this thread never draws or
 // reads a page's pixels (50-100 ms a page): it only routes them to the recognizer's workers. Left with
-// no document open for a while, it ends, and the memory PDF.js holds with it.
-let raster, rasterEnding, asked = 0;
-const RASTER_IDLE_MS = 30_000;
+// no document open for a while, it ends, and the memory PDF.js + OCR workers hold with it.
+let raster, rasterEnding, ocrEnding, asked = 0;
+const RASTER_IDLE_MS = 5_000;
+const OCR_IDLE_MS = 5_000;
+function ocrQuiet() {
+  clearTimeout(ocrEnding);
+  if (!documents.size && !queue.length && !running && !answers.size) ocrEnding = setTimeout(() => {
+    if (documents.size || queue.length || running || answers.size) return;
+    disposeOCR();
+  }, OCR_IDLE_MS);
+}
 function rasterQuiet() {
   clearTimeout(rasterEnding);
   if (raster && !documents.size && !answers.size) rasterEnding = setTimeout(() => {
     if (documents.size || answers.size) return;
     raster.terminate(); raster = undefined;
   }, RASTER_IDLE_MS);
+  ocrQuiet();
 }
 const answers = new Map();
 function rasterWorker() {
@@ -50,9 +59,11 @@ const documents = new Map();
 function useDocument(source, bytes) {
   let entry = documents.get(source);
   if (!entry) documents.set(source, entry = { users: 0, pages: null,
-    // A copy: the worker takes the bytes it is given.
-    open: () => entry.pages ??= assetsReady(['rasterWorker']).then(() => { const copy = bytes.slice();
-      return ask({ open: source, bytes: copy }, [copy.buffer]); }).then(({ pages }) => pages) });
+    // Transfer whole owned buffers directly; only slice when given a subarray view.
+    open: () => entry.pages ??= assetsReady(['rasterWorker']).then(() => {
+      const view = bytes.byteOffset === 0 && bytes.byteLength === bytes.buffer.byteLength ? bytes : bytes.slice();
+      return ask({ open: source, bytes: view }, [view.buffer]);
+    }).then(({ pages }) => pages) });
   entry.users += 1;
   return { open: entry.open, close() {
     if (--entry.users) return;
@@ -65,14 +76,38 @@ function useDocument(source, bytes) {
 // A page is read once however many passes ask for it, at the highest priority any asks.
 const queue = [], sourceOrder = new Map(), reads = new Map();
 // Sources whose pages have begun, with how many are being read, until one has no page queued or being read.
-const begun = new Map();
+const begun = new Map(), holdWaiters = new Set();
 let running = 0, held = 0;
-/** While the promise is pending, pages no one waits on (none of priority) are not begun. */
+/** While the promise is pending, background recognition and page jobs wait until it finishes. */
 export function holdBackground(promise) {
   held += 1;
-  promise.finally(() => { held -= 1; setTimeout(drain, 0); });
+  promise.finally(() => {
+    held -= 1;
+    if (!held) {
+      for (const wake of holdWaiters) wake();
+      holdWaiters.clear();
+    }
+    setTimeout(drain, 0);
+  });
+}
+function waitUnhold(signal) {
+  if (!held) return;
+  return new Promise((resolve, reject) => {
+    const done = () => {
+      holdWaiters.delete(wake);
+      signal?.removeEventListener('abort', onAbort);
+    };
+    const wake = () => { done(); resolve(); };
+    const onAbort = () => {
+      done();
+      reject(signal.reason ?? new DOMException('Recognition cancelled', 'AbortError'));
+    };
+    holdWaiters.add(wake);
+    signal?.addEventListener('abort', onAbort, { once: true });
+  });
 }
 function readPage(source, key, bytes, page_index, priority, signal) {
+  clearTimeout(ocrEnding);
   const id = `${key}:${page_index}`;
   let job = reads.get(id);
   if (!job) {
@@ -115,6 +150,7 @@ function drain() {
       setTimeout(drain, 0);
     });
   }
+  if (!running && !queue.length) ocrQuiet();
 }
 async function recognizeOne(source, key, bytes, page_index, signal) {
   signal.throwIfAborted();
@@ -141,6 +177,8 @@ async function recognizeOne(source, key, bytes, page_index, signal) {
 }
 export async function recognizePdf(bytes, sourceSha256, pages, signal, completed = () => {}, priorityPages = pages, order) {
   signal?.throwIfAborted();
+  clearTimeout(ocrEnding);
+  if (!priorityPages?.length) await waitUnhold(signal);
   if (order !== undefined) sourceOrder.set(sourceSha256, order);
   else if (!sourceOrder.has(sourceSha256)) sourceOrder.set(sourceSha256, sourceOrder.size);
   const key = `${__OCR_RUNTIME_SHA256__}:${sourceSha256}`;
