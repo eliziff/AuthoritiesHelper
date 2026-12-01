@@ -238,8 +238,8 @@ function mainRuntime() {
   if (runtime?.failure) { runtime.close(); runtime = undefined; }
   return runtime ??= withMounts(startRuntime());
 }
-// The runtime loads once the page has drawn, so the first request finds it ready.
-(globalThis.requestIdleCallback ?? setTimeout)(mainRuntime, { timeout: 2000 });
+// The runtime starts as soon as the page parses, so WASM compilation and warmup overlap initial setup.
+void parsed.then(() => setTimeout(mainRuntime, 0));
 
 let nextDraftId = 0;
 function draftPayload(asked, input) {
