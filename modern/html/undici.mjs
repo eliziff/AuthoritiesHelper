@@ -99,14 +99,14 @@ async function publisherPdf(url, init) {
 async function servicePdf(url, init) {
   const service = new URL(pdfServiceUrl || new URL("pdf", DEFAULT_SERVICE_URL).href);
   service.searchParams.set("source", url.href);
-  const request = { signal: init.signal, credentials: "omit", referrerPolicy: "no-referrer" };
+  const request = { signal: init.signal ?? AbortSignal.timeout(15_000), credentials: "omit", referrerPolicy: "no-referrer" };
   let response;
   try { response = await serviceFetch(service, request); }
   catch (error) {
     // The service answers a page whose address it does not serve without letting it read the
     // answer, which fails as a network failure does; an opaque request resolves for any answer.
-    if (!(error instanceof TypeError) || !await serviceFetch(service, { ...request, method: "HEAD",
-      mode: "no-cors" }).then(() => true, () => false)) throw error;
+    if (!(error instanceof TypeError) || !await serviceFetch(service, { ...request,
+      signal: AbortSignal.timeout(4_000), method: "HEAD", mode: "no-cors" }).then(() => true, () => false)) throw error;
     throw Object.assign(new Error("The publisher PDF service does not serve this page's address."),
       { code: "origin_denied" });
   }
@@ -129,7 +129,8 @@ async function networkFetch(input, init = {}) {
   if (localOnly) throw new Error(`${url.hostname} is not asked: "Use only local data" is on.`);
   const { dispatcher: _dispatcher, duplex: _duplex, redirect, ...rest } = init;
   if (DIRECT_HOSTS.has(url.hostname)) {
-    return directAnswer(url, { ...rest, credentials: "omit", referrerPolicy: "no-referrer",
+    const signal = rest.signal ? AbortSignal.any([rest.signal, AbortSignal.timeout(15_000)]) : AbortSignal.timeout(15_000);
+    return directAnswer(url, { ...rest, signal, credentials: "omit", referrerPolicy: "no-referrer",
       redirect: redirect === "manual" ? "follow" : redirect });
   }
   if (directPage(url)) return globalThis.fetch(url, { ...rest, credentials: "omit", referrerPolicy: "no-referrer",

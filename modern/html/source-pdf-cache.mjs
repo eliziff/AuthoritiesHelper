@@ -14,7 +14,11 @@ export const usePage = (send) => { post = send; };
 function ask(type, url) {
   const id = ++next;
   return new Promise((resolve) => {
-    waiting.set(id, resolve);
+    const timer = setTimeout(() => {
+      if (!waiting.delete(id)) return;
+      resolve(null);
+    }, 3_000);
+    waiting.set(id, (value) => { clearTimeout(timer); resolve(value); });
     post({ type, id, url });
   });
 }

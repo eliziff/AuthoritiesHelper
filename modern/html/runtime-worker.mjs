@@ -20,12 +20,14 @@ const UNANSWERED_CODES = new Set(["timeout", "publisher_error", "service_error",
 async function browserDownloadOriginalPdf(input, signal) {
   const { sourceUrl: rawSource, pdfUrl } = input;
   const queue = publisherOriginalUrls(rawSource, pdfUrl);
+  const totalTimeout = AbortSignal.timeout(15_000);
   let failed = false;
-  for (const rawUrl of queue.slice(0, 12)) {
+  for (const rawUrl of queue.slice(0, 6)) {
     signal?.throwIfAborted();
+    if (totalTimeout.aborted) { failed = true; break; }
     let response;
     try {
-      const requestSignal = signal ? AbortSignal.any([signal, AbortSignal.timeout(30_000)]) : AbortSignal.timeout(30_000);
+      const requestSignal = signal ? AbortSignal.any([signal, totalTimeout]) : totalTimeout;
       response = await browserFetch(rawUrl, {
         signal: requestSignal,
         headers: { Accept: "application/pdf, application/octet-stream" },
@@ -35,6 +37,7 @@ async function browserDownloadOriginalPdf(input, signal) {
       const { code, pdfUrl: advertisedPdf } = error ?? {};
       if (code === "verification_required") throw new PublisherDownloadFailure(rawUrl, "blocked", advertisedPdf);
       if (code === "origin_denied") throw new PublisherDownloadFailure(rawUrl, "refused");
+      if (totalTimeout.aborted) { failed = true; break; }
       if (error instanceof TypeError || error?.name === "TimeoutError" || UNANSWERED_CODES.has(String(code))) {
         failed = true;
         continue;
