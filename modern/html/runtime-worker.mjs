@@ -109,7 +109,7 @@ const active = new Map(), residentDrafts = new Map();
 function keepResidentDraft(draftId, draft) {
   residentDrafts.delete(draftId);
   residentDrafts.set(draftId, draft);
-  if (residentDrafts.size > 16) residentDrafts.delete(residentDrafts.keys().next().value);
+  if (residentDrafts.size > 4) residentDrafts.delete(residentDrafts.keys().next().value);
 }
 async function handle({ id, operation, input }) {
   warming.abort();

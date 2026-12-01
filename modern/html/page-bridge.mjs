@@ -255,7 +255,7 @@ function rememberDraft(asked, draft, draftId) {
   const index = asked.recentDrafts.indexOf(draft);
   if (index !== -1) asked.recentDrafts.splice(index, 1);
   asked.recentDrafts.push(draft);
-  if (asked.recentDrafts.length > 8) asked.drafts.delete(asked.recentDrafts.shift());
+  if (asked.recentDrafts.length > 4) asked.drafts.delete(asked.recentDrafts.shift());
 }
 
 /** `operation` asked of the runtime `asked`. */
