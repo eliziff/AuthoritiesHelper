@@ -229,6 +229,7 @@ const pool = [];
 const POOL_MAX = Math.min(4, Math.max(2, (globalThis.navigator?.hardwareConcurrency || 4) - 1));
 const POOL_IDLE_MS = 20_000;
 const PARALLEL_OPS = new Set(["annotations", "pdf", "source-read", "source-text"]);
+const workerByRole = new Map();
 function scheduleIdleReclaim(worker) {
   if (worker === runtime) return;
   clearTimeout(worker.idleTimer);
@@ -237,6 +238,7 @@ function scheduleIdleReclaim(worker) {
     const idx = pool.indexOf(worker);
     if (idx !== -1 && worker.pending.size === 0) {
       pool.splice(idx, 1);
+      for (const [k, v] of workerByRole) if (v === worker) workerByRole.delete(k);
       worker.close();
     }
   }, POOL_IDLE_MS);
@@ -253,20 +255,43 @@ function mainRuntime() {
   if (runtime?.failure) { runtime.close(); runtime = undefined; }
   return runtime ??= withMounts(startRuntime());
 }
-function runtimeFor(operation) {
+function runtimeFor(operation, input) {
   const main = mainRuntime();
-  if (native || !PARALLEL_OPS.has(operation) || main.pending.size === 0) return main;
+  if (native || !PARALLEL_OPS.has(operation)) return main;
   for (let i = pool.length - 1; i >= 0; i--) {
-    if (pool[i].failure) { pool[i].close(); pool.splice(i, 1); }
+    if (pool[i].failure) {
+      for (const [k, v] of workerByRole) if (v === pool[i]) workerByRole.delete(k);
+      pool[i].close();
+      pool.splice(i, 1);
+    }
+  }
+  const roleKey = input?.bindingRole ?? input?.role;
+  if (roleKey) {
+    const pinned = workerByRole.get(roleKey);
+    if (pinned && !pinned.failure && (pinned === main || pool.includes(pinned))) {
+      clearTimeout(pinned.idleTimer);
+      return pinned;
+    }
+  }
+  if (main.pending.size === 0) {
+    if (roleKey) workerByRole.set(roleKey, main);
+    return main;
   }
   const idle = pool.find((w) => w.pending.size === 0);
-  if (idle) { clearTimeout(idle.idleTimer); return idle; }
+  if (idle) {
+    clearTimeout(idle.idleTimer);
+    if (roleKey) workerByRole.set(roleKey, idle);
+    return idle;
+  }
   if (pool.length < POOL_MAX - 1) {
     const extra = withMounts(startRuntime());
     pool.push(extra);
+    if (roleKey) workerByRole.set(roleKey, extra);
     return extra;
   }
-  return [main, ...pool].reduce((best, w) => (w.pending.size < best.pending.size ? w : best), main);
+  const chosen = [main, ...pool].reduce((best, w) => (w.pending.size < best.pending.size ? w : best), main);
+  if (roleKey) workerByRole.set(roleKey, chosen);
+  return chosen;
 }
 // The runtime starts as soon as the page parses, so WASM compilation and warmup overlap initial setup.
 void parsed.then(() => setTimeout(mainRuntime, 0));
@@ -312,7 +337,7 @@ function ask(asked, operation, input, { signal, progress, quoteProgress, sourceP
 globalThis.AUTHORITIES_OPERATIONS = async (operation, input, options = {}) => {
   const { signal } = options;
   signal?.throwIfAborted();
-  const asked = runtimeFor(operation);
+  const asked = runtimeFor(operation, input);
   if (operation === "mount-store" && !native) mounts.set(input.store, input);
   await asked.ready;
   signal?.throwIfAborted();
