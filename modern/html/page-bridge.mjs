@@ -226,8 +226,21 @@ return { ready, pending, drafts: new WeakMap(), recentDrafts: [],
 // Persistent main runtime + on-demand parallel worker pool (sharing the compiled WebAssembly.Module) for heavy PDF/annotation ops.
 let runtime;
 const pool = [];
-const POOL_MAX = 3;
+const POOL_MAX = Math.min(4, Math.max(2, (globalThis.navigator?.hardwareConcurrency || 4) - 1));
+const POOL_IDLE_MS = 20_000;
 const PARALLEL_OPS = new Set(["annotations", "pdf", "source-read", "source-text"]);
+function scheduleIdleReclaim(worker) {
+  if (worker === runtime) return;
+  clearTimeout(worker.idleTimer);
+  if (worker.pending.size > 0) return;
+  worker.idleTimer = setTimeout(() => {
+    const idx = pool.indexOf(worker);
+    if (idx !== -1 && worker.pending.size === 0) {
+      pool.splice(idx, 1);
+      worker.close();
+    }
+  }, POOL_IDLE_MS);
+}
 const mounts = new Map();
 function withMounts(started) {
   const ready = started.ready, given = [...mounts.values()];
@@ -247,7 +260,7 @@ function runtimeFor(operation) {
     if (pool[i].failure) { pool[i].close(); pool.splice(i, 1); }
   }
   const idle = pool.find((w) => w.pending.size === 0);
-  if (idle) return idle;
+  if (idle) { clearTimeout(idle.idleTimer); return idle; }
   if (pool.length < POOL_MAX - 1) {
     const extra = withMounts(startRuntime());
     pool.push(extra);
@@ -283,7 +296,8 @@ function ask(asked, operation, input, { signal, progress, quoteProgress, sourceP
   let built;
   if (operation === "build") holdBackground(new Promise(resolve => { built = resolve; }));
   return new Promise((resolve, reject) => {
-    const finish = () => { pending.delete(id); signal?.removeEventListener("abort", onAbort); built?.(); };
+    clearTimeout(asked.idleTimer);
+    const finish = () => { pending.delete(id); signal?.removeEventListener("abort", onAbort); built?.(); scheduleIdleReclaim(asked); };
     const onAbort = () => { post({ type: "abort", id }); finish(); reject(new DOMException("The operation was aborted.", "AbortError")); };
     pending.set(id, { progress, quoteProgress, sourceProgress,
       resolve: result => { finish(); rememberDraft(asked, draft, draftId); resolve(result); },
