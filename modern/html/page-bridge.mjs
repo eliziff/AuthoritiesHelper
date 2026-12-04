@@ -217,15 +217,17 @@ const ready = (native ? Promise.resolve([null, null, null])
     providerServiceUrl: globalThis.ALR_PROVIDER_SERVICE_URL
     ? new URL(globalThis.ALR_PROVIDER_SERVICE_URL, location.href).href : undefined,
     pdfServiceUrl: globalThis.ALR_PDF_SERVICE_URL ? new URL(globalThis.ALR_PDF_SERVICE_URL, location.href).href : undefined });
-  runtimeCode = null; engineModule = null; docAsset = null;
 }));
 ready.catch(() => { /* each request reports it */ });
 return { ready, pending, drafts: new WeakMap(), recentDrafts: [],
   post: (message, transfer) => worker.postMessage(message, transfer), close: () => worker?.terminate(),
   get failure() { return failure; } };
 }
-// One persistent runtime handles the page's work (restarted only after a crash/failure).
+// Persistent main runtime + on-demand parallel worker pool (sharing the compiled WebAssembly.Module) for heavy PDF/annotation ops.
 let runtime;
+const pool = [];
+const POOL_MAX = 3;
+const PARALLEL_OPS = new Set(["annotations", "pdf", "source-read", "source-text"]);
 const mounts = new Map();
 function withMounts(started) {
   const ready = started.ready, given = [...mounts.values()];
@@ -237,6 +239,21 @@ function withMounts(started) {
 function mainRuntime() {
   if (runtime?.failure) { runtime.close(); runtime = undefined; }
   return runtime ??= withMounts(startRuntime());
+}
+function runtimeFor(operation) {
+  const main = mainRuntime();
+  if (native || !PARALLEL_OPS.has(operation) || main.pending.size === 0) return main;
+  for (let i = pool.length - 1; i >= 0; i--) {
+    if (pool[i].failure) { pool[i].close(); pool.splice(i, 1); }
+  }
+  const idle = pool.find((w) => w.pending.size === 0);
+  if (idle) return idle;
+  if (pool.length < POOL_MAX - 1) {
+    const extra = withMounts(startRuntime());
+    pool.push(extra);
+    return extra;
+  }
+  return [main, ...pool].reduce((best, w) => (w.pending.size < best.pending.size ? w : best), main);
 }
 // The runtime starts as soon as the page parses, so WASM compilation and warmup overlap initial setup.
 void parsed.then(() => setTimeout(mainRuntime, 0));
@@ -281,7 +298,7 @@ function ask(asked, operation, input, { signal, progress, quoteProgress, sourceP
 globalThis.AUTHORITIES_OPERATIONS = async (operation, input, options = {}) => {
   const { signal } = options;
   signal?.throwIfAborted();
-  const asked = mainRuntime();
+  const asked = runtimeFor(operation);
   if (operation === "mount-store" && !native) mounts.set(input.store, input);
   await asked.ready;
   signal?.throwIfAborted();
