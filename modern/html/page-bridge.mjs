@@ -228,7 +228,7 @@ let runtime;
 const pool = [];
 const POOL_MAX = Math.min(4, Math.max(2, (globalThis.navigator?.hardwareConcurrency || 4) - 1));
 const POOL_IDLE_MS = 20_000;
-const PARALLEL_OPS = new Set(["annotations", "pdf", "source-read", "source-text"]);
+const PARALLEL_OPS = new Set(["annotations", "pdf", "source-read", "source-text", "excerpt-pages", "source-quotes"]);
 const workerByRole = new Map();
 function scheduleIdleReclaim(worker) {
   if (worker === runtime) return;
