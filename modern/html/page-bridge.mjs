@@ -98,8 +98,9 @@ let nextId = 0;
 // A desktop program runs the runtime itself, natively, and names where the page reaches it
 // (../webview/native-runtime.mjs); its page carries no runtime or engine.
 // The engine, compiled once as it streams in, reused if the worker restarts.
-let engineModule;
+let engineModule, runtimeBlob;
 const compiledEngine = () => engineModule ??= parsed.then(() => payload.engine).then((engine) => unpackAsset(engine, true));
+const runtimeCode = () => runtimeBlob ??= parsed.then(() => inflateOnce(payload.runtime)).then((response) => response.blob());
 const preparedDoc = () => parsed.then(() => payload.doc).then((doc) => doc
   ? unpackAsset(doc).then((buffer) => new Uint8Array(buffer)) : null);
 
@@ -142,8 +143,7 @@ function startRuntime() {
 const pending = new Map(), recognition = new Map();
 let worker, failure = null;
 const ready = (native ? Promise.resolve([null, null, null])
-  : Promise.all([parsed.then(() => inflateOnce(payload.runtime)).then((response) => response.blob()),
-    compiledEngine(), preparedDoc()]))
+  : Promise.all([runtimeCode(), compiledEngine(), preparedDoc()]))
   .then(([code, module, doc]) => new Promise((resolve, reject) => {
   const workerUrl = code && URL.createObjectURL(new Blob([code], { type: "text/javascript" }));
   worker = native ? nativeChannel(native) : new Worker(workerUrl, { name: "authorities-runtime" });
@@ -221,26 +221,9 @@ return { ready, pending,
   post: (message, transfer) => worker.postMessage(message, transfer), close: () => worker?.terminate(),
   get failure() { return failure; } };
 }
-// Persistent main runtime + on-demand parallel worker pool (sharing the compiled WebAssembly.Module) for heavy PDF/annotation ops.
-let runtime;
-const pool = [];
-const POOL_MAX = Math.min(4, Math.max(2, (globalThis.navigator?.hardwareConcurrency || 4) - 1));
-const POOL_IDLE_MS = 10_000;
-const PARALLEL_OPS = new Set(["annotations", "pdf", "source-read", "source-text", "excerpt-pages", "source-quotes", "book-front", "pdf-authority"]);
-const workerByRole = new Map();
-function scheduleIdleReclaim(worker) {
-  if (worker === runtime) return;
-  clearTimeout(worker.idleTimer);
-  if (worker.pending.size > 0) return;
-  worker.idleTimer = setTimeout(() => {
-    const idx = pool.indexOf(worker);
-    if (idx !== -1 && worker.pending.size === 0) {
-      pool.splice(idx, 1);
-      for (const [k, v] of workerByRole) if (v === worker) workerByRole.delete(k);
-      worker.close();
-    }
-  }, POOL_IDLE_MS);
-}
+// Single persistent engine runtime with two-lane priority scheduling (interactive ahead of background).
+let runtime, interactiveInFlight = 0, backgroundInFlight = 0;
+const backgroundQueue = [];
 const mounts = new Map();
 function withMounts(started) {
   const ready = started.ready, given = [...mounts.values()];
@@ -253,43 +236,10 @@ function mainRuntime() {
   if (runtime?.failure) { runtime.close(); runtime = undefined; }
   return runtime ??= withMounts(startRuntime());
 }
-function runtimeFor(operation, input) {
-  const main = mainRuntime();
-  if (native || !PARALLEL_OPS.has(operation)) return main;
-  for (let i = pool.length - 1; i >= 0; i--) {
-    if (pool[i].failure) {
-      for (const [k, v] of workerByRole) if (v === pool[i]) workerByRole.delete(k);
-      pool[i].close();
-      pool.splice(i, 1);
-    }
-  }
-  const roleKey = input?.bindingRole ?? input?.role;
-  if (roleKey) {
-    const pinned = workerByRole.get(roleKey);
-    if (pinned && !pinned.failure && (pinned === main || pool.includes(pinned))) {
-      clearTimeout(pinned.idleTimer);
-      return pinned;
-    }
-  }
-  if (main.pending.size === 0) {
-    if (roleKey) workerByRole.set(roleKey, main);
-    return main;
-  }
-  const idle = pool.find((w) => w.pending.size === 0);
-  if (idle) {
-    clearTimeout(idle.idleTimer);
-    if (roleKey) workerByRole.set(roleKey, idle);
-    return idle;
-  }
-  if (pool.length < POOL_MAX - 1) {
-    const extra = withMounts(startRuntime());
-    pool.push(extra);
-    if (roleKey) workerByRole.set(roleKey, extra);
-    return extra;
-  }
-  const chosen = [main, ...pool].reduce((best, w) => (w.pending.size < best.pending.size ? w : best), main);
-  if (roleKey) workerByRole.set(roleKey, chosen);
-  return chosen;
+function pumpBackground() {
+  if (interactiveInFlight > 0 || backgroundInFlight > 0 || !backgroundQueue.length) return;
+  const next = backgroundQueue.shift();
+  next();
 }
 // The runtime starts as soon as the page parses, so WASM compilation and warmup overlap initial setup.
 void parsed.then(() => setTimeout(mainRuntime, 0));
@@ -300,29 +250,55 @@ function ask(asked, operation, input, { signal, progress, quoteProgress, sourceP
   const id = ++nextId;
   let built;
   if (operation === "build") holdBackground(new Promise(resolve => { built = resolve; }));
+  const wireInput = input?.draft && input?.draftKey
+    ? (asked.draftKey === input.draftKey ? { ...input, draft: undefined } : (asked.draftKey = input.draftKey, input))
+    : input;
   return new Promise((resolve, reject) => {
-    clearTimeout(asked.idleTimer);
-    const finish = () => { pending.delete(id); signal?.removeEventListener("abort", onAbort); built?.(); scheduleIdleReclaim(asked); };
+    const finish = () => { pending.delete(id); signal?.removeEventListener("abort", onAbort); built?.(); };
     const onAbort = () => { post({ type: "abort", id }); finish(); reject(new DOMException("The operation was aborted.", "AbortError")); };
     pending.set(id, { progress, quoteProgress, sourceProgress,
       resolve: result => { finish(); resolve(result); },
       fail: error => { finish(); reject(error); } });
     signal?.addEventListener("abort", onAbort, { once: true });
     try {
-      post({ type: "operation", id, operation, input }, (input?.files ?? []).map(file => file.bytes.buffer));
+      post({ type: "operation", id, operation, input: wireInput }, (wireInput?.files ?? []).map(file => file.bytes.buffer));
     } catch (error) { pending.get(id)?.fail(error); }
+  });
+}
+
+function waitBackgroundTurn(signal) {
+  if (interactiveInFlight === 0 && backgroundInFlight === 0) {
+    backgroundInFlight++;
+    return Promise.resolve();
+  }
+  return new Promise((resolve, reject) => {
+    const run = () => {
+      signal?.removeEventListener("abort", onAbort);
+      backgroundInFlight++;
+      resolve();
+    };
+    const onAbort = () => {
+      const idx = backgroundQueue.indexOf(run);
+      if (idx !== -1) backgroundQueue.splice(idx, 1);
+      reject(new DOMException("The operation was aborted.", "AbortError"));
+    };
+    signal?.addEventListener("abort", onAbort, { once: true });
+    backgroundQueue.push(run);
   });
 }
 
 globalThis.AUTHORITIES_OPERATIONS = async (operation, input, options = {}) => {
   const { signal } = options;
   signal?.throwIfAborted();
-  const asked = runtimeFor(operation, input);
-  if (operation === "mount-store" && !native) mounts.set(input.store, input);
-  await asked.ready;
-  signal?.throwIfAborted();
-  if (asked.failure) throw asked.failure;
+  const isBackground = !native && (options.background === true || operation === "discrepancies");
+  if (isBackground) await waitBackgroundTurn(signal);
+  else interactiveInFlight++;
   try {
+    const asked = mainRuntime();
+    if (operation === "mount-store" && !native) mounts.set(input.store, input);
+    await asked.ready;
+    signal?.throwIfAborted();
+    if (asked.failure) throw asked.failure;
     const result = await ask(asked, operation, input, options);
     if (!native && result?.mount) {
       mounts.set(result.mount.store, result.mount);
@@ -330,10 +306,13 @@ globalThis.AUTHORITIES_OPERATIONS = async (operation, input, options = {}) => {
       return rest;
     }
     return result;
-  }
-  catch (error) {
+  } catch (error) {
     if (!native && (operation === "a2aj-install" || operation === "a2aj-remove")) mounts.delete("a2aj");
     throw error;
+  } finally {
+    if (isBackground) backgroundInFlight--;
+    else interactiveInFlight--;
+    pumpBackground();
   }
 };
 
