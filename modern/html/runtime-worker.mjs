@@ -108,30 +108,14 @@ async function warmEngine() {
   }
 }
 let operations;
-const active = new Map(), residentDrafts = new Map();
-function keepResidentDraft(draftId, draft) {
-  residentDrafts.delete(draftId);
-  residentDrafts.set(draftId, draft);
-  if (residentDrafts.size > 4) residentDrafts.delete(residentDrafts.keys().next().value);
-}
+const active = new Map();
 async function handle({ id, operation, input }) {
   warming.abort();
   const controller = new AbortController();
   active.set(id, controller);
   try {
     controller.signal.throwIfAborted();
-    let effectiveInput = input;
-    if (input?.draftId !== undefined) {
-      if (input.draft === undefined) {
-        const cached = residentDrafts.get(input.draftId);
-        if (!cached) throw Object.assign(new ApplicationError(409, "Authorities draft is not resident"), { code: "DRAFT_NOT_RESIDENT" });
-        keepResidentDraft(input.draftId, cached);
-        effectiveInput = { ...input, draft: cached };
-      } else if (typeof input.draft === "object" && input.draft !== null) {
-        keepResidentDraft(input.draftId, input.draft);
-      }
-    }
-    const result = await operations[operation](effectiveInput, { signal: controller.signal,
+    const result = await operations[operation](input, { signal: controller.signal,
       progress: message => self.postMessage({ type: "progress", id, message }),
       quoteProgress: value => self.postMessage({ type: "quote-progress", id, value }),
       sourceProgress: value => self.postMessage({ type: "source-progress", id, value }) });

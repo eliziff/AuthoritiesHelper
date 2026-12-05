@@ -97,12 +97,10 @@ globalThis.AUTHORITIES_PDF_DECODERS = () => decoders ??= parsed.then(() => Promi
 let nextId = 0;
 // A desktop program runs the runtime itself, natively, and names where the page reaches it
 // (../webview/native-runtime.mjs); its page carries no runtime or engine.
-// The runtime is carried gzipped: it is inflated off the main thread, then started as its Worker.
-let runtimeCode;
-// The engine, compiled once as it streams in, for every runtime the page starts: a compiled module is shared, not copied.
-let engineModule, docAsset;
+// The engine, compiled once as it streams in, reused if the worker restarts.
+let engineModule;
 const compiledEngine = () => engineModule ??= parsed.then(() => payload.engine).then((engine) => unpackAsset(engine, true));
-const preparedDoc = () => docAsset ??= parsed.then(() => payload.doc).then((doc) => doc
+const preparedDoc = () => parsed.then(() => payload.doc).then((doc) => doc
   ? unpackAsset(doc).then((buffer) => new Uint8Array(buffer)) : null);
 
 /** The program's runtime as a Worker is spoken to: messages go in POST bodies, in order, and come back from a
@@ -144,7 +142,7 @@ function startRuntime() {
 const pending = new Map(), recognition = new Map();
 let worker, failure = null;
 const ready = (native ? Promise.resolve([null, null, null])
-  : Promise.all([runtimeCode ??= parsed.then(() => inflateOnce(payload.runtime)).then((response) => response.blob()),
+  : Promise.all([parsed.then(() => inflateOnce(payload.runtime)).then((response) => response.blob()),
     compiledEngine(), preparedDoc()]))
   .then(([code, module, doc]) => new Promise((resolve, reject) => {
   const workerUrl = code && URL.createObjectURL(new Blob([code], { type: "text/javascript" }));
@@ -219,7 +217,7 @@ const ready = (native ? Promise.resolve([null, null, null])
     pdfServiceUrl: globalThis.ALR_PDF_SERVICE_URL ? new URL(globalThis.ALR_PDF_SERVICE_URL, location.href).href : undefined });
 }));
 ready.catch(() => { /* each request reports it */ });
-return { ready, pending, drafts: new WeakMap(), recentDrafts: [],
+return { ready, pending,
   post: (message, transfer) => worker.postMessage(message, transfer), close: () => worker?.terminate(),
   get failure() { return failure; } };
 }
@@ -240,27 +238,9 @@ function mainRuntime() {
 // The runtime starts as soon as the page parses, so WASM compilation and warmup overlap initial setup.
 void parsed.then(() => setTimeout(mainRuntime, 0));
 
-let nextDraftId = 0;
-function draftPayload(asked, input) {
-  if (!input?.draft || typeof input.draft !== "object") return { payload: input };
-  const existing = asked.drafts.get(input.draft);
-  if (existing) return { payload: { ...input, draft: undefined, draftId: existing }, draft: input.draft, draftId: existing };
-  const draftId = String(++nextDraftId);
-  return { payload: { ...input, draftId }, draft: input.draft, draftId };
-}
-function rememberDraft(asked, draft, draftId) {
-  if (!draft) return;
-  asked.drafts.set(draft, draftId);
-  const index = asked.recentDrafts.indexOf(draft);
-  if (index !== -1) asked.recentDrafts.splice(index, 1);
-  asked.recentDrafts.push(draft);
-  if (asked.recentDrafts.length > 4) asked.drafts.delete(asked.recentDrafts.shift());
-}
-
 /** `operation` asked of the runtime `asked`. */
 function ask(asked, operation, input, { signal, progress, quoteProgress, sourceProgress } = {}) {
   const { post, pending } = asked;
-  const { payload, draft, draftId } = draftPayload(asked, input);
   const id = ++nextId;
   let built;
   if (operation === "build") holdBackground(new Promise(resolve => { built = resolve; }));
@@ -268,11 +248,11 @@ function ask(asked, operation, input, { signal, progress, quoteProgress, sourceP
     const finish = () => { pending.delete(id); signal?.removeEventListener("abort", onAbort); built?.(); };
     const onAbort = () => { post({ type: "abort", id }); finish(); reject(new DOMException("The operation was aborted.", "AbortError")); };
     pending.set(id, { progress, quoteProgress, sourceProgress,
-      resolve: result => { finish(); rememberDraft(asked, draft, draftId); resolve(result); },
+      resolve: result => { finish(); resolve(result); },
       fail: error => { finish(); reject(error); } });
     signal?.addEventListener("abort", onAbort, { once: true });
     try {
-      post({ type: "operation", id, operation, input: payload }, (payload.files ?? []).map(file => file.bytes.buffer));
+      post({ type: "operation", id, operation, input }, (input?.files ?? []).map(file => file.bytes.buffer));
     } catch (error) { pending.get(id)?.fail(error); }
   });
 }
