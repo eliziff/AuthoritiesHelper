@@ -250,9 +250,6 @@ function ask(asked, operation, input, { signal, progress, quoteProgress, sourceP
   const id = ++nextId;
   let built;
   if (operation === "build") holdBackground(new Promise(resolve => { built = resolve; }));
-  const wireInput = input?.draft && input?.draftKey
-    ? (asked.draftKey === input.draftKey ? { ...input, draft: undefined } : (asked.draftKey = input.draftKey, input))
-    : input;
   return new Promise((resolve, reject) => {
     const finish = () => { pending.delete(id); signal?.removeEventListener("abort", onAbort); built?.(); };
     const onAbort = () => { post({ type: "abort", id }); finish(); reject(new DOMException("The operation was aborted.", "AbortError")); };
@@ -261,7 +258,7 @@ function ask(asked, operation, input, { signal, progress, quoteProgress, sourceP
       fail: error => { finish(); reject(error); } });
     signal?.addEventListener("abort", onAbort, { once: true });
     try {
-      post({ type: "operation", id, operation, input: wireInput }, (wireInput?.files ?? []).map(file => file.bytes.buffer));
+      post({ type: "operation", id, operation, input }, (input?.files ?? []).map(file => file.bytes.buffer));
     } catch (error) { pending.get(id)?.fail(error); }
   });
 }
@@ -290,7 +287,7 @@ function waitBackgroundTurn(signal) {
 globalThis.AUTHORITIES_OPERATIONS = async (operation, input, options = {}) => {
   const { signal } = options;
   signal?.throwIfAborted();
-  const isBackground = !native && (options.background === true || operation === "discrepancies");
+  const isBackground = !native && (options.background === true || operation === "discrepancies" || operation === "book-front");
   if (isBackground) await waitBackgroundTurn(signal);
   else interactiveInFlight++;
   try {

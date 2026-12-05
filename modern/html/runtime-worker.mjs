@@ -4,7 +4,6 @@ import { createWasi } from "./wasi.mjs";
 import { createStructureAddon } from "./structure-addon.mjs";
 import { ApplicationError } from "../../../backend/src/lib/applicationError";
 import { createAuthoritiesBookOperations } from "../../../backend/src/lib/authoritiesBookOperations";
-import { draft as decodeDraft } from "../../../backend/src/lib/authoritiesSourceOperations";
 import { authoritySourceServices } from "../../../backend/src/lib/authoritiesSources";
 import { PublisherDownloadFailure, publisherOriginalUrls } from "../../../backend/src/lib/publisherOriginal";
 import { reachForeignCaseHosts } from "../../../backend/src/lib/legalSources";
@@ -109,7 +108,6 @@ async function warmEngine() {
   }
 }
 let operations;
-let cachedDraft = { key: "", state: null };
 const active = new Map();
 async function handle({ id, operation, input }) {
   warming.abort();
@@ -117,10 +115,6 @@ async function handle({ id, operation, input }) {
   active.set(id, controller);
   try {
     controller.signal.throwIfAborted();
-    if (input?.draftKey) {
-      if (input.draft !== undefined) cachedDraft = { key: input.draftKey, state: decodeDraft(input.draft) };
-      if (cachedDraft.key === input.draftKey && cachedDraft.state) input = { ...input, draft: cachedDraft.state };
-    }
     const result = await operations[operation](input, { signal: controller.signal,
       progress: message => self.postMessage({ type: "progress", id, message }),
       quoteProgress: value => self.postMessage({ type: "quote-progress", id, value }),
@@ -128,7 +122,7 @@ async function handle({ id, operation, input }) {
     controller.signal.throwIfAborted();
     // Each result owns its outgoing copies; moving them cannot detach cached native buffers.
     const outgoing = { ...result, files: result.files?.map(file => ({ ...file, bytes: Uint8Array.from(file.bytes) })) };
-    self.postMessage({ type: "result", id, result: outgoing },
+    self.postMessage({ type: "result", id, result: outgoing, wasmBytes: structureNative().memoryBytes?.() ?? 0 },
       (outgoing.files ?? []).map(file => file.bytes.buffer));
   } catch (error) {
     if (!controller.signal.aborted) {
